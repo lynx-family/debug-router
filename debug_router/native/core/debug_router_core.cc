@@ -358,7 +358,7 @@ int32_t DebugRouterCore::Plug(
 }
 
 int32_t DebugRouterCore::GetUSBPort() {
-  return transport_manager_.GetListeningPort();
+  return transport_manager_.GetTcpListeningPort();
 }
 
 #if defined(DEBUGROUTER_ENABLE_IOS_USB_START_PORT)
@@ -377,10 +377,10 @@ bool DebugRouterCore::SetUSBStartPort(int32_t start_port) {
           current_transceiver_->GetType() == ConnectionType::kUsb) {
         current_transceiver_->Disconnect();
       }
-      transport_manager_.RestartServerWithStartPort(start_port, should_run);
+      transport_manager_.RestartTcpServerWithStartPort(start_port, should_run);
     });
   } else {
-    transport_manager_.SetStartPort(start_port);
+    transport_manager_.SetTcpStartPort(start_port);
   }
   return true;
 #else
@@ -913,9 +913,9 @@ void DebugRouterCore::UpdateServerState() {
               current_transceiver->Disconnect();
             }
             if (should_run) {
-              transport_manager_.StartServer();
+              transport_manager_.StartTcpServer();
             } else {
-              transport_manager_.StopServer();
+              transport_manager_.StopTcpServer();
             }
           }
 

@@ -5,12 +5,6 @@
 #ifndef DEBUGROUTER_NATIVE_SOCKET_SOCKET_SERVER_API_H
 #define DEBUGROUTER_NATIVE_SOCKET_SOCKET_SERVER_API_H
 
-#include <atomic>
-#include <mutex>
-#include <queue>
-#include <string>
-#include <thread>
-
 #include "debug_router/native/log/logging.h"
 #include "debug_router/native/socket/count_down_latch.h"
 #include "debug_router/native/socket/socket_server_type.h"
