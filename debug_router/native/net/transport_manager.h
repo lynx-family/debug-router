@@ -5,8 +5,6 @@
 #ifndef DEBUGROUTER_NATIVE_NET_TRANSPORT_MANAGER_H_
 #define DEBUGROUTER_NATIVE_NET_TRANSPORT_MANAGER_H_
 
-#include <memory>
-
 #include "debug_router/native/core/message_transceiver.h"
 #include "debug_router/native/socket/socket_server_api.h"
 
@@ -18,29 +16,29 @@ class TransportManager {
  public:
   void Init(core::MessageTransceiverDelegate *delegate);
 
-  void StartServer() { socket_server_->StartServer(); }
-  void StopServer(
+  void StartTcpServer() { socket_server_->StartServer(); }
+  void StopTcpServer(
       // intermediate state, need to be deleted after connection is refactored
       bool invalidate_listening_port = false) {
     socket_server_->StopServer(invalidate_listening_port);
   }
 
-  int32_t GetListeningPort() const {
+  int32_t GetTcpListeningPort() const {
     return socket_server_ ? socket_server_->GetListeningPort()
                           : socket_server::kInvalidPort;
   }
 
 #if defined(DEBUGROUTER_ENABLE_IOS_USB_START_PORT)
-  bool SetStartPort(int32_t start_port) {
+  bool SetTcpStartPort(int32_t start_port) {
     return socket_server_ && socket_server_->SetStartPort(start_port);
   }
 
   // intermediate state, need to be deleted after connection is refactored
-  void RestartServerWithStartPort(int32_t start_port, bool should_run) {
-    StopServer(/*invalidate_listening_port=*/true);
-    SetStartPort(start_port);
+  void RestartTcpServerWithStartPort(int32_t start_port, bool should_run) {
+    StopTcpServer(/*invalidate_listening_port=*/true);
+    SetTcpStartPort(start_port);
     if (should_run) {
-      StartServer();
+      StartTcpServer();
     }
   }
 #endif
@@ -54,18 +52,18 @@ class TransportManager {
  public:
   void Init(core::MessageTransceiverDelegate *) {}
 
-  void StartServer() {}
-  void StopServer(
+  void StartTcpServer() {}
+  void StopTcpServer(
       // intermediate state, need to be deleted after connection is refactored
       bool = false) {}
 
-  int32_t GetListeningPort() const { return socket_server::kInvalidPort; }
+  int32_t GetTcpListeningPort() const { return socket_server::kInvalidPort; }
 
 #if defined(DEBUGROUTER_ENABLE_IOS_USB_START_PORT)
-  bool SetStartPort(int32_t) { return false; }
+  bool SetTcpStartPort(int32_t) { return false; }
 
   // intermediate state, need to be deleted after connection is refactored
-  void RestartServerWithStartPort(int32_t, bool) {}
+  void RestartTcpServerWithStartPort(int32_t, bool) {}
 #endif
 };
 #endif
