@@ -13,7 +13,7 @@ export type ConnectorFacadeOption = Omit<
   "traceRecorder"
 > & { enableWebSocket?: boolean };
 
-export const MULTIPLEXER_PROTOCOL_VERSION = 2;
+export const MULTIPLEXER_PROTOCOL_VERSION = 3;
 
 export type MultiplexerHealthRequest = {
   kind: "health";

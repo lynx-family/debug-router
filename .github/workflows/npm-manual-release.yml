@@ -16,9 +16,48 @@ jobs:
     steps:
       - name: Download Source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
+      - name: Check multiplexer protocol version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          stable_tag='^v?[0-9]+\.[0-9]+\.[0-9]+-connector$'
+          if [[ ! $GITHUB_REF_NAME =~ $stable_tag ]]; then
+            echo "Skipping protocol version check for a prerelease."
+            exit 0
+          fi
+
+          # Only compare stable releases reachable from this commit, excluding this release.
+          tags=$(git tag --list '*-connector')
+          matches=()
+          while IFS= read -r tag; do
+            if [[ $tag =~ $stable_tag && $tag != "$GITHUB_REF_NAME" ]]; then
+              matches+=(--match "$tag")
+            fi
+          done <<< "$tags"
+          previous_tag=$(git describe --tags --abbrev=0 "${matches[@]}" HEAD)
+
+          file=debug_router_connector/src/multiplexer/protocol/control.ts
+          pattern='s/^export const MULTIPLEXER_PROTOCOL_VERSION = ([0-9]+);[[:space:]]*$/\1/p'
+          previous=$(git show "$previous_tag:$file" | sed -nE "$pattern")
+          current=$(sed -nE "$pattern" "$file")
+          # Validate both values before Bash arithmetic, including its integer range.
+          integer='^(0|[1-9][0-9]{0,17})$'
+          if [[ ! $previous =~ $integer || ! $current =~ $integer ]]; then
+            echo "::error::Cannot read a valid MULTIPLEXER_PROTOCOL_VERSION from $previous_tag or HEAD."
+            exit 1
+          fi
+          expected=$((previous + 1))
+          echo "MULTIPLEXER_PROTOCOL_VERSION: $previous_tag=$previous, current=$current"
+          if [[ $current -ne $expected ]]; then
+            echo "::error::MULTIPLEXER_PROTOCOL_VERSION must be exactly $expected ($previous_tag: $previous + 1), got $current."
+            exit 1
+          fi
       - uses: pnpm/action-setup@fe02b34f77f8bc703788d5817da081398fad5dd2 # v4.0.0
         with:
           version: 7.33.6
