@@ -4,33 +4,32 @@
 
 #include "debug_router/native/net/websocket_task.h"
 
+#include <algorithm>
+#include <climits>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+
 #include "debug_router/native/core/target_filter_util.h"
 #include "debug_router/native/core/util.h"
+#include "debug_router/native/net/websocket_client.h"
 
-#if defined(_WIN32)
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
-#include <errno.h>
-#include <netdb.h>
-#include <sys/socket.h>
-#include <sys/types.h>
-#include <unistd.h>
-
-#define SOCKET int
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <poll.h>
 #endif
 
 namespace debugrouter {
 namespace net {
 
-// custom error for websocket
 const int kParseUrlErrorCode = -102;
-const int kNullSocketGuard = -103;
 const int kUnexpectedOpcode = -104;
 const int kUnexpectedMaskPayloadLen = -105;
 const int kDeflatedMessageUnimplemented = -106;
 
 namespace {
+
+using State = WebSocketClient::State;
 
 const size_t kMaxDecodedWebSocketUrlLength = 2048;
 const size_t kMaxWebSocketHostLength = 253;
@@ -144,22 +143,19 @@ bool ParseWebSocketUrl(const std::string &decoded_url,
   return true;
 }
 
-}  // namespace
+constexpr size_t kIoBudget = 64 * 1024;
 
-// Helper function to convert Windows wide string to narrow string for logging
 #ifdef _WIN32
-std::string WideToNarrow(const WCHAR *wide_str) {
-  if (!wide_str) return "";
-  int size_needed = WideCharToMultiByte(CP_UTF8, 0, wide_str, -1, nullptr, 0,
-                                        nullptr, nullptr);
-  std::string narrow_str(size_needed - 1, 0);
-  WideCharToMultiByte(CP_UTF8, 0, wide_str, -1, &narrow_str[0], size_needed,
-                      nullptr, nullptr);
-  return narrow_str;
-}
+using PollDescriptor = WSAPOLLFD;
+constexpr short kReadEvents = POLLRDNORM;
+constexpr short kWriteEvents = POLLWRNORM;
+#else
+using PollDescriptor = pollfd;
+constexpr short kReadEvents = POLLIN;
+constexpr short kWriteEvents = POLLOUT;
 #endif
 
-int GetErrorMessage() {
+int SocketError() {
 #ifdef _WIN32
   return WSAGetLastError();
 #else
@@ -167,179 +163,375 @@ int GetErrorMessage() {
 #endif
 }
 
-static int readline(SOCKET sock, char *buf, size_t size) {
-  if (buf == nullptr || size == 0) {
-    return -1;
-  }
-
-  char *out = buf;
-  char *end = buf + size - 1;
-  while (out < end) {
-    int res = static_cast<int>(recv(sock, out, 1, 0));
-    if (res == 1) {
-      if (*out++ == '\n') {
-        *out = '\0';
-        return static_cast<int>(out - buf);
-      }
-      continue;
-    }
-    *out = '\0';
-    return res == 0 ? 0 : -1;
-  }
-  *out = '\0';
-  return -1;
-}
-
-WebSocketTask::WebSocketTask(
-    std::shared_ptr<core::MessageTransceiver> transceiver,
-    const std::string &url)
-    : transceiver_(transceiver),
-      url_(url),
-      socket_guard_(
-          std::make_unique<base::SocketGuard>(socket_server::kInvalidSocket)) {}
-
-WebSocketTask::~WebSocketTask() { shutdown(); }
-
-#ifdef TESTING
-bool WebSocketTask::IsValidWebSocketUrlForTest(const std::string &url) {
-  ParsedWebSocketUrl parsed_url;
-  return ParseWebSocketUrl(util::decodeURIComponent(url), &parsed_url);
-}
-
-std::string WebSocketTask::GetRequestTargetForTest(const std::string &url) {
-  ParsedWebSocketUrl parsed_url;
-  if (!ParseWebSocketUrl(util::decodeURIComponent(url), &parsed_url)) {
-    return std::string();
-  }
-  return parsed_url.request_target;
-}
+bool WouldBlock(int error) {
+#ifdef _WIN32
+  return error == WSAEWOULDBLOCK;
+#else
+  return error == EAGAIN || error == EWOULDBLOCK;
 #endif
+}
 
-void WebSocketTask::BeginTransportShutdown() {
-  stopping_.store(true, std::memory_order_relaxed);
-  if (socket_guard_) {
-    socket_guard_->ShutdownAndReset();
+bool Interrupted(int error) {
+#ifdef _WIN32
+  return error == WSAEINTR;
+#else
+  return error == EINTR;
+#endif
+}
+
+bool SetNonBlocking(SocketType socket) {
+#ifdef _WIN32
+  u_long enabled = 1;
+  return ioctlsocket(socket, FIONBIO, &enabled) == 0;
+#else
+  int flags = fcntl(socket, F_GETFL, 0);
+  return flags >= 0 && fcntl(socket, F_SETFL, flags | O_NONBLOCK) == 0;
+#endif
+}
+
+template <typename Fn>
+bool RunGuarded(const char *stage, Fn &&fn) {
+#if __cpp_exceptions >= 199711L
+  try {
+    fn();
+    return true;
+  } catch (const std::exception &e) {
+    LOGE("WebSocketTask " << stage << " failed with exception: " << e.what());
+    return false;
+  } catch (...) {
+    LOGE("WebSocketTask " << stage << " failed with unknown exception");
+    return false;
+  }
+#else
+  (void)stage;
+  fn();
+  return true;
+#endif
+}
+
+}  // namespace
+
+WebSocketTask::WebSocketTask() = default;
+
+WebSocketTask::~WebSocketTask() {
+  Stop();
+  if (wake_read_ != socket_server::kInvalidSocket) {
+    CLOSESOCKET(wake_read_);
+  }
+  if (wake_write_ != socket_server::kInvalidSocket) {
+    CLOSESOCKET(wake_write_);
+  }
+#ifdef _WIN32
+  if (winsock_initialized_) {
+    WSACleanup();
+  }
+#endif
+}
+
+bool WebSocketTask::Start() {
+  std::lock_guard<std::mutex> lock(commands_mutex_);
+  if (stopping_.load() || worker_id_ != std::thread::id{}) {
+    return false;
+  }
+  if (!InitWakeSockets()) {
+    LOGE("WebSocketTask: failed to initialize wake sockets: " << SocketError());
+    // Restarting the task is not supported, so mark it stopping to prevent
+    // future starts.
+    stopping_.store(true);
+    return false;
+  }
+  worker_ = std::thread([this]() { Run(); });
+  worker_id_ = worker_.get_id();
+  return true;
+}
+
+bool WebSocketTask::InitWakeSockets() {
+#ifdef _WIN32
+  WSADATA data;
+  if (WSAStartup(MAKEWORD(2, 2), &data) != 0) {
+    return false;
+  }
+  winsock_initialized_ = true;
+  wake_read_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  wake_write_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (wake_read_ == socket_server::kInvalidSocket ||
+      wake_write_ == socket_server::kInvalidSocket) {
+    return false;
+  }
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  int address_size = sizeof(address);
+  if (bind(wake_read_, reinterpret_cast<sockaddr *>(&address), address_size) !=
+          0 ||
+      getsockname(wake_read_, reinterpret_cast<sockaddr *>(&address),
+                  &address_size) != 0 ||
+      connect(wake_write_, reinterpret_cast<sockaddr *>(&address),
+              address_size) != 0) {
+    return false;
+  }
+#else
+  int sockets[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) {
+    return false;
+  }
+  wake_read_ = sockets[0];
+  wake_write_ = sockets[1];
+#endif
+  base::SetNoSigPipe(wake_write_);
+  return SetNonBlocking(wake_read_) && SetNonBlocking(wake_write_);
+}
+
+void WebSocketTask::Wake() {
+  const char byte = 0;
+  // A full nonblocking wake socket already has a notification pending.
+  while (base::SendNoSigPipe(wake_write_, &byte, 1) < 0 &&
+         Interrupted(SocketError())) {
   }
 }
 
-void WebSocketTask::SendInternal(const std::string &data) {
-  if (stopping_.load(std::memory_order_relaxed) ||
-      (socket_guard_ &&
-       socket_guard_->Get() == socket_server::kInvalidSocket)) {
-    LOGI("WebSocketTask::SendInternal: dropping send for closed connection.");
-    return;
-  }
-  const char *buf = data.data();
-  size_t payloadLen = data.size();
-  uint8_t prefix[14];
-  size_t prefix_len = 2;
-
-  prefix[0] = 1 /*OP_TEXT*/ | 0x80 /*FIN*/;
-
-  if (payloadLen > 65535) {
-    prefix[1] = 127;
-    *reinterpret_cast<uint32_t *>(prefix + 2) = 0;
-    prefix[6] = payloadLen >> 24;
-    prefix[7] = payloadLen >> 16;
-    prefix[8] = payloadLen >> 8;
-    prefix[9] = payloadLen;
-    prefix_len += 8;
-  } else if (payloadLen > 125) {
-    prefix[1] = 126;
-    prefix[2] = payloadLen >> 8;
-    prefix[3] = payloadLen;
-    prefix_len += 2;
-  } else {
-    prefix[1] = payloadLen;
-  }
-
-  // All frames sent from client to server have this bit set to 1.
-  prefix[1] |= 0x80 /*MASK*/;
-  *reinterpret_cast<uint32_t *>(prefix + prefix_len) = 0;
-  prefix_len += 4;
-
-  if (!socket_guard_) {
-    onFailure("Socket_guard_ is nullptr.", kNullSocketGuard);
-    return;
-  }
-  if (data.find("Page.screencastFrame") != std::string::npos) {
-    LOGI("WebSocketTask: [TX]: Page.screencastFrame Sent.");
-  } else if (data.find("Lynx.screenshotCapture") != std::string::npos) {
-    LOGI("WebSocketTask: [TX]: Lynx.screenshotCapture Sent.");
-  } else {
-    auto log_level = util::GetVerboseMessageLogLevel(data);
-    if (log_level == util::VerboseMessageLogLevel::kInfo) {
-      LOGI("WebSocketTask: [TX]: " << buf);
-    }
-  }
-  if (base::SendNoSigPipe(socket_guard_->Get(), prefix, prefix_len) == -1) {
-    LOGE("send prefix_len error.");
-    onFailure("Send prefix_len error.", GetErrorMessage());
-    return;
-  }
-  if (base::SendNoSigPipe(socket_guard_->Get(), buf, payloadLen) == -1) {
-    LOGE("send buf error.");
-    onFailure("Send buf error.", GetErrorMessage());
-    return;
-  }
+bool WebSocketTask::Post(std::function<void()> command) {
+  return PostDelayed(std::move(command), std::chrono::milliseconds(0));
 }
 
-void WebSocketTask::Start() {
-  submit([this]() { StartInternal(); });
-}
-
-void WebSocketTask::StartInternal() {
-  stopping_.store(false, std::memory_order_relaxed);
-  failure_reported_.store(false, std::memory_order_relaxed);
-  closed_reported_.store(false, std::memory_order_relaxed);
-  is_connected_.store(false, std::memory_order_relaxed);
-  if (!do_connect()) {
-    LOGE("Websocket connect failed.");
-    return;
+bool WebSocketTask::PostDelayed(std::function<void()> command,
+                                std::chrono::milliseconds delay) {
+  std::lock_guard<std::mutex> lock(commands_mutex_);
+  if (stopping_.load() || worker_id_ == std::thread::id{}) {
+    return false;
   }
-
-  onOpen();
-
-  std::string msg;
-  while (do_read(msg)) {
-    auto log_level = util::GetVerboseMessageLogLevel(msg);
-    if (log_level == util::VerboseMessageLogLevel::kInfo) {
-      LOGI("[RX]:" << msg);
-    }
-    if (core::internal::ShouldDropIncomingByTargetFilter(msg, "WebSocket")) {
-      continue;
-    }
-    onMessage(msg);
-  }
-
-  // StartInternal resets closed_reported_ before every connect attempt, so the
-  // unconditional onClose() here is safe: pre-open failures still stay silent
-  // because NotifyClosedOnce() also checks is_connected_.
-  onClose();
+  commands_.emplace(Clock::now() + delay, std::move(command));
+  Wake();
+  return true;
 }
 
 void WebSocketTask::Stop() {
-  LOGI("WebSocketTask::Stop");
-  BeginTransportShutdown();
-  NotifyClosedOnce();
-  shutdown();
+  bool on_worker;
+  {
+    std::lock_guard<std::mutex> lock(commands_mutex_);
+    stopping_.store(true);
+    commands_.clear();
+    if (wake_write_ != socket_server::kInvalidSocket) {
+      Wake();
+    }
+    on_worker = std::this_thread::get_id() == worker_id_;
+  }
+  if (on_worker) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(stop_mutex_);
+  if (worker_.joinable()) {
+    worker_.join();
+  }
 }
 
-bool WebSocketTask::do_connect() {
-  url_ = util::decodeURIComponent(url_);
-  ParsedWebSocketUrl parsed_url;
-  if (!ParseWebSocketUrl(url_, &parsed_url)) {
-    LOGE("Parse url error, decoded url length: " << url_.size());
-    onFailure("Websocket Task: Parse url error.", kParseUrlErrorCode);
+bool WebSocketTask::Connect(const Client &client) {
+  std::lock_guard<std::mutex> lock(commands_mutex_);
+  if (stopping_.load() || worker_id_ == std::thread::id{}) {
     return false;
   }
+  clients_.push_back(client);
+  commands_.emplace(Clock::now(),
+                    [this, client]() { ConnectInternal(client); });
+  Wake();
+  return true;
+}
 
-  struct addrinfo ai, *servinfo;
-  memset(&ai, 0, sizeof ai);
-  ai.ai_family = AF_INET;  // IPV4
-  ai.ai_socktype = SOCK_STREAM;
-  char str_port[16];
-  snprintf(str_port, sizeof(str_port), "%d", parsed_url.port);
+void WebSocketTask::Close(const Client &client) {
+  Post([this, client]() { Finish(client); });
+}
+
+// http://tools.ietf.org/html/rfc6455#section-5.2  Base Framing Protocol
+//
+//  0                   1                   2                   3
+//  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
+// +-+-+-+-+-------+-+-------------+-------------------------------+
+// |F|R|R|R| opcode|M| Payload len |    Extended payload length    |
+// |I|S|S|S|  (4)  |A|     (7)     |             (16/64)           |
+// |N|V|V|V|       |S|             |   (if payload len==126/127)   |
+// | |1|2|3|       |K|             |                               |
+// +-+-+-+-+-------+-+-------------+ - - - - - - - - - - - - - - - +
+// |     Extended payload length continued, if payload len == 127  |
+// + - - - - - - - - - - - - - - - +-------------------------------+
+// |                               |Masking-key, if MASK set to 1  |
+// +-------------------------------+-------------------------------+
+// | Masking-key (continued)       |          Payload Data         |
+// +-------------------------------- - - - - - - - - - - - - - - - +
+// :                     Payload Data continued ...                :
+// + - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - +
+// |                     Payload Data continued ...                |
+// +---------------------------------------------------------------+
+
+void WebSocketTask::Send(const Client &client, const std::string &data) {
+  Post([client, data]() {
+    if (client->GetState() != State::kOpen) {
+      LOGI("WebSocketTask::Send: dropping send for closed connection.");
+      return;
+    }
+    const uint64_t payloadLen = data.size();
+    uint8_t prefix[14] = {};
+    size_t prefix_len = 2;
+
+    prefix[0] = 1 /*OP_TEXT*/ | 0x80 /*FIN*/;
+
+    if (payloadLen > 65535) {
+      prefix[1] = 127;
+      for (int shift = 56; shift >= 0; shift -= 8) {
+        prefix[prefix_len++] = payloadLen >> shift;
+      }
+    } else if (payloadLen > 125) {
+      prefix[1] = 126;
+      prefix[2] = payloadLen >> 8;
+      prefix[3] = payloadLen;
+      prefix_len += 2;
+    } else {
+      prefix[1] = payloadLen;
+    }
+
+    // All frames sent from client to server have this bit set to 1.
+    prefix[1] |= 0x80 /*MASK*/;
+    prefix_len += 4;
+
+    client->send_buffer_.append(reinterpret_cast<const char *>(prefix),
+                                prefix_len);
+    client->send_buffer_.append(data);
+    if (data.find("Page.screencastFrame") != std::string::npos) {
+      LOGI("WebSocketTask: [TX]: Page.screencastFrame Sent.");
+    } else if (data.find("Lynx.screenshotCapture") != std::string::npos) {
+      LOGI("WebSocketTask: [TX]: Lynx.screenshotCapture Sent.");
+    } else {
+      auto log_level = util::GetVerboseMessageLogLevel(data);
+      if (log_level == util::VerboseMessageLogLevel::kInfo) {
+        LOGI("WebSocketTask: [TX]: " << data);
+      }
+    }
+  });
+}
+
+// Drives the shared I/O loop: runs due commands, polls active client sockets
+// and the wake socket, and cleans up remaining clients on stop.
+void WebSocketTask::Run() {
+  while (!stopping_.load()) {
+    // Step 1: Bound command work so socket I/O also makes progress.
+    for (size_t count = 0; count < 64 && !stopping_.load(); ++count) {
+      std::function<void()> command;
+      {
+        std::lock_guard<std::mutex> lock(commands_mutex_);
+        auto next = commands_.begin();
+        if (next == commands_.end() || next->first > Clock::now()) {
+          break;
+        }
+        command = std::move(next->second);
+        commands_.erase(next);
+      }
+      RunGuarded("command", [&]() { command(); });
+    }
+    if (stopping_.load()) {
+      break;
+    }
+    // Step 2: Prepare poll descriptors for active clients and the wake socket.
+    std::vector<Client> clients;
+    {
+      std::lock_guard<std::mutex> lock(commands_mutex_);
+      clients = clients_;
+    }
+    clients.erase(std::remove_if(clients.begin(), clients.end(),
+                                 [](const Client &client) {
+                                   return !client->socket_ ||
+                                          client->GetState() == State::kClosed;
+                                 }),
+                  clients.end());
+    std::vector<PollDescriptor> descriptors;
+    descriptors.push_back({wake_read_, kReadEvents, 0});
+    for (const auto &client : clients) {
+      short events = kReadEvents;
+      if (client->GetState() == State::kConnecting ||
+          client->send_offset_ < client->send_buffer_.size()) {
+        events |= kWriteEvents;
+      }
+      descriptors.push_back({client->socket_->Get(), events, 0});
+    }
+
+    // Step 3: Poll the wake and client sockets using the next command delay.
+    int timeout = -1;
+    {
+      std::lock_guard<std::mutex> lock(commands_mutex_);
+      if (!commands_.empty()) {
+        auto remaining = commands_.begin()->first - Clock::now();
+        if (remaining <= Clock::duration::zero()) {
+          timeout = 0;
+        } else {
+          auto delay =
+              std::chrono::duration_cast<std::chrono::milliseconds>(remaining)
+                  .count();
+          timeout = static_cast<int>(std::min<int64_t>(INT_MAX, delay + 1));
+        }
+      }
+    }
+#ifdef _WIN32
+    int ready = WSAPoll(descriptors.data(),
+                        static_cast<ULONG>(descriptors.size()), timeout);
+#else
+    int ready = poll(descriptors.data(), descriptors.size(), timeout);
+#endif
+    if (ready < 0) {
+      if (!Interrupted(SocketError())) {
+        LOGE("WebSocketTask poll failed: " << SocketError());
+        Stop();
+      }
+      continue;
+    }
+    if (descriptors[0].revents & kReadEvents) {
+      char bytes[256];
+      for (int count = 0; count < 64; ++count) {
+        if (recv(wake_read_, bytes, sizeof(bytes), 0) <= 0) {
+          break;
+        }
+      }
+    }
+    for (size_t index = 0; index < clients.size() && !stopping_.load();
+         ++index) {
+      if (!RunGuarded("HandleEvents", [&]() {
+            HandleEvents(clients[index], descriptors[index + 1].revents);
+          })) {
+        RunGuarded("Finish", [&]() {
+          Finish(clients[index], "WebSocketTask: unhandled exception.");
+        });
+      }
+    }
+  }
+  std::vector<Client> clients;
+  {
+    std::lock_guard<std::mutex> lock(commands_mutex_);
+    clients = clients_;
+  }
+  for (auto client = clients.rbegin(); client != clients.rend(); ++client) {
+    RunGuarded("Finish", [&]() { Finish(*client); });
+  }
+}
+
+// Parses the target URL, resolves addresses via getaddrinfo, queues the HTTP
+// upgrade request, and initiates the first nonblocking connect attempt.
+void WebSocketTask::ConnectInternal(const Client &client) {
+  if (client->IsClosingOrClosed() || stopping_.load()) {
+    Finish(client);
+    return;
+  }
+  if (client->GetState() != State::kConnecting) {
+    return;
+  }
+  const auto &url = client->GetServerUrl();
+  LOGI("WebSocketClient::Connect, url=" << url);
+  ParsedWebSocketUrl parsed;
+  if (!ParseWebSocketUrl(util::decodeURIComponent(url), &parsed)) {
+    Finish(client, "Websocket Task: Parse url error.", kParseUrlErrorCode);
+    return;
+  }
+  addrinfo hints{};
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  addrinfo *addresses = nullptr;
+  // DNS remains synchronous on the shared thread; connect and I/O never block.
   /*
   Reason why getaddrinfo fails:
   - DNS resolution issues:
@@ -357,41 +549,90 @@ bool WebSocketTask::do_connect() {
     The network environment is isolated, which limits DNS query requests and can
   also cause getaddrinfo to fail to work properly.
   */
-  int ret = getaddrinfo(parsed_url.host.c_str(), str_port, &ai, &servinfo);
-  if (ret != 0) {
+  int result =
+      getaddrinfo(parsed.host.c_str(), std::to_string(parsed.port).c_str(),
+                  &hints, &addresses);
+  if (result != 0) {
 #ifdef _WIN32
-    LOGE("getaddrinfo Error: " << WideToNarrow(gai_strerror(ret)));
-    onFailure("Websocket Task: getaddrinfo Error.", ret);
+    LOGE("WebSocketTask getaddrinfo failed: " << gai_strerrorA(result)
+                                              << ", error_code: " << result);
 #else
-    // Other system error; errno is set to indicate the error.
-    if (ret == EAI_SYSTEM) {
-      LOGE("getaddrinfo Error: " << strerror(GetErrorMessage()));
-      onFailure("Websocket Task: getaddrinfo Error.", GetErrorMessage());
+    if (result == EAI_SYSTEM) {
+      // EAI_SYSTEM reports the underlying system error through errno.
+      result = SocketError();
+      LOGE("WebSocketTask getaddrinfo failed: " << strerror(result)
+                                                << ", error_code: " << result);
     } else {
-      LOGE("getaddrinfo Error: " << gai_strerror(ret));
-      onFailure("Websocket Task: getaddrinfo Error.", ret);
+      LOGE("WebSocketTask getaddrinfo failed: " << gai_strerror(result)
+                                                << ", error_code: " << result);
     }
 #endif
-    return false;
+    Finish(client, "Websocket Task: getaddrinfo Error.", result);
+    return;
   }
+  for (auto address = addresses; address; address = address->ai_next) {
+    client->addresses_.push_back(
+        *reinterpret_cast<sockaddr_in *>(address->ai_addr));
+  }
+  freeaddrinfo(addresses);
+  if (client->IsClosingOrClosed() || stopping_.load()) {
+    Finish(client);
+    return;
+  }
+  client->send_buffer_ = "GET " + parsed.request_target + " HTTP/1.1\r\n" +
+                         "Host: " + parsed.host + ":" +
+                         std::to_string(parsed.port) + "\r\n" +
+                         "Upgrade: websocket\r\n"
+                         "Connection: Upgrade\r\n"
+                         "Sec-WebSocket-Key: x3JJHMbDL1EzLkh9GBhXDw==\r\n"
+                         "Sec-WebSocket-Version: 13\r\n\r\n";
+  ConnectNextAddress(client, 0);
+}
 
-  bool is_connect_success = false;
-  for (auto p = servinfo; p != NULL; p = p->ai_next) {
-    auto sockfd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-    if (sockfd == -1) {
+// Tries resolved addresses in order using nonblocking sockets until one
+// connects immediately, enters EINPROGRESS, or all candidates fail.
+void WebSocketTask::ConnectNextAddress(const Client &client, int error_code) {
+  client->socket_.reset();
+  while (client->next_address_ < client->addresses_.size()) {
+    if (client->IsClosingOrClosed() || stopping_.load()) {
+      Finish(client);
+      return;
+    }
+    const auto &address = client->addresses_[client->next_address_++];
+    SocketType socket_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (socket_fd == socket_server::kInvalidSocket) {
+      error_code = SocketError();
       continue;
     }
-    // Upon successful completion, connect() shall return 0; otherwise, -1 shall
-    // be returned and errno set to indicate the error.
-    if (connect(sockfd, p->ai_addr, p->ai_addrlen) != -1) {
-      socket_guard_ = std::make_unique<base::SocketGuard>(sockfd);
-      is_connect_success = true;
-      LOGI("Connect socket success. sockfd: " << sockfd);
-      break;
-    } else {
-      LOGE("connect Error: " << GetErrorMessage());
+    auto socket_guard = std::make_unique<base::SocketGuard>(socket_fd);
+    if (!SetNonBlocking(socket_fd)) {
+      error_code = SocketError();
+      continue;
     }
-    CLOSESOCKET(sockfd);
+    int result =
+        connect(socket_fd, reinterpret_cast<const sockaddr *>(&address),
+                sizeof(address));
+    error_code = result == 0 ? 0 : SocketError();
+#ifdef _WIN32
+    bool pending = WouldBlock(error_code) || error_code == WSAEINPROGRESS;
+#else
+    bool pending = error_code == EINPROGRESS || Interrupted(error_code);
+#endif
+    // A nonblocking connect may still be in progress. Check its result through
+    // SO_ERROR after poll reports readiness.
+    if (result == 0 || pending) {
+      client->socket_ = std::move(socket_guard);
+      if (result == 0) {
+        LOGI("WebSocketTask connect socket success, sockfd: "
+             << client->socket_->Get());
+        client->addresses_.clear();
+        if (!client->TryTransition(State::kConnecting, State::kHandshake)) {
+          Finish(client);
+        }
+      }
+      return;
+    }
+    LOGE("WebSocketTask connect error: " << error_code);
   }
   /*
   Reason why connect fails:
@@ -417,207 +658,305 @@ bool WebSocketTask::do_connect() {
   You can check errmsg by
   https://pubs.opengroup.org/onlinepubs/7908799/xns/syssocket.h.html
   */
-  if (!is_connect_success) {
-    onFailure("Websocket Task: socket connect failed.", GetErrorMessage());
-  }
+  Finish(client, "Websocket Task: socket connect failed.", error_code);
+}
 
-  if (socket_guard_ == nullptr) {
-    LOGE("Connect " << url_.c_str() << "Error: socket_guard_ is nullptr.");
-    freeaddrinfo(servinfo);
-    return false;
+// Dispatches poll readiness for a client: checks SO_ERROR while connecting,
+// flushes pending writes, and reads handshake or frame data.
+void WebSocketTask::HandleEvents(const Client &client, short events) {
+  State state = client->GetState();
+  if (state == State::kClosed) {
+    return;
   }
-  freeaddrinfo(servinfo);
-
-  char buf[512];
-  const std::string upgrade_request =
-      "GET " + parsed_url.request_target + " HTTP/1.1\r\n" +
-      "Host: " + parsed_url.host + ":" + std::to_string(parsed_url.port) +
-      "\r\n" +
-      "Upgrade: websocket\r\n"
-      "Connection: Upgrade\r\n"
-      "Sec-WebSocket-Key: x3JJHMbDL1EzLkh9GBhXDw==\r\n"
-      "Sec-WebSocket-Version: 13\r\n\r\n";
-  if (base::SendNoSigPipe(socket_guard_->Get(), upgrade_request.c_str(),
-                          upgrade_request.size()) == -1) {
-    LOGE("send http upgrade error: " << GetErrorMessage());
-    onFailure("Websocket Task: socket send failed.", GetErrorMessage());
-    return false;
+  if (state == State::kClosing) {
+    Finish(client);
+    return;
   }
-
-  /*
-  Reason why connect fails:
-  - Connection interruption:
-    When reading data, the connection may have been closed by the other party,
-  or the network may be interrupted, making it impossible to continue reading
-  data.
-  - Timeout:
-    If not enough data is received within the specified time, readline may time
-  out and return an error.
-  - Data format error:
-    If the data format sent by the other party does not meet the expectations of
-  readline, it may cause reading failure.
-  - Buffer overflow:
-    If the amount of data read exceeds the size of the buffer, it may cause data
-  loss or reading errors.
-  */
-  int status;
-  if (readline(socket_guard_->Get(), buf, sizeof(buf)) < 10 ||
-      sscanf(buf, "HTTP/1.1 %d Switching Protocols\r\n", &status) != 1 ||
-      status != 101) {
-    LOGE("Connect Error: " << url_.c_str());
-    onFailure("Websocket Task: do_connect Switching Protocol failed.",
-              GetErrorMessage());
-    return false;
+  if (!events) {
+    return;
   }
-
-  while (true) {
-    int line_len = readline(socket_guard_->Get(), buf, sizeof(buf));
-    if (line_len <= 0) {
-      onFailure("Websocket Task: do_connect read header failed.",
-                GetErrorMessage());
-      return false;
+  if (state == State::kConnecting) {
+    // Poll write readiness alone does not mean the connection succeeded.
+    int error = 0;
+#ifdef _WIN32
+    int size = sizeof(error);
+#else
+    socklen_t size = sizeof(error);
+#endif
+    if (getsockopt(client->socket_->Get(), SOL_SOCKET, SO_ERROR,
+                   reinterpret_cast<char *>(&error), &size) != 0) {
+      error = SocketError();
     }
-    if (buf[0] == '\r' || buf[0] == '\n') {
+    if (error != 0) {
+      ConnectNextAddress(client, error);
+      return;
+    }
+    LOGI("WebSocketTask connect socket success, sockfd: "
+         << client->socket_->Get());
+    client->addresses_.clear();
+    if (!client->TryTransition(State::kConnecting, State::kHandshake)) {
+      Finish(client);
+      return;
+    }
+  }
+  if (events & kWriteEvents) {
+    Write(client);
+  }
+  state = client->GetState();
+  if ((state == State::kHandshake || state == State::kOpen) &&
+      (events & (kReadEvents | POLLHUP | POLLERR | POLLNVAL))) {
+    Read(client);
+  }
+}
+
+// Flushes buffered outbound bytes up to kIoBudget without blocking and
+// compacts the send buffer as data is written.
+void WebSocketTask::Write(const Client &client) {
+  size_t remaining = kIoBudget;
+  while (remaining && client->send_offset_ < client->send_buffer_.size()) {
+    if (stopping_.load() || client->IsClosingOrClosed()) {
+      Finish(client);
+      return;
+    }
+    size_t length =
+        std::min(remaining, client->send_buffer_.size() - client->send_offset_);
+    auto written = base::SendNoSigPipe(
+        client->socket_->Get(),
+        client->send_buffer_.data() + client->send_offset_, length);
+    if (written < 0) {
+      int error = SocketError();
+      if (WouldBlock(error)) {
+        break;
+      }
+      if (Interrupted(error)) {
+        continue;
+      }
+      Finish(client, "Websocket Task: socket send failed.", error);
+      return;
+    }
+    if (written == 0) {
+      // Preserve the existing behavior: a zero-byte write does not close the
+      // connection. Yield without consuming data and retry on write readiness.
       break;
     }
-    size_t len = strlen(buf);
-    if (len >= 2 && buf[len - 2] == '\r' && buf[len - 1] == '\n') {
-      buf[len - 2] = '\0';
-    } else if (len >= 1 && buf[len - 1] == '\n') {
-      buf[len - 1] = '\0';
+    client->send_offset_ += written;
+    remaining -= written;
+  }
+  if (client->send_offset_ == client->send_buffer_.size()) {
+    client->send_buffer_.clear();
+    client->send_offset_ = 0;
+  } else if (client->send_offset_ >= kIoBudget &&
+             client->send_offset_ * 2 >= client->send_buffer_.size()) {
+    client->send_buffer_.erase(0, client->send_offset_);
+    client->send_offset_ = 0;
+  }
+}
+
+// Reads inbound socket bytes up to kIoBudget without blocking and feeds
+// them into handshake and WebSocket frame parsing.
+void WebSocketTask::Read(const Client &client) {
+  char buffer[16 * 1024];
+  size_t remaining = kIoBudget;
+  while (remaining) {
+    if (stopping_.load() || client->IsClosingOrClosed()) {
+      Finish(client);
+      return;
     }
-    LOGI(buf);
+    int received = static_cast<int>(
+        recv(client->socket_->Get(), buffer,
+             static_cast<int>(std::min(sizeof(buffer), remaining)), 0));
+    if (received < 0) {
+      int error = SocketError();
+      if (WouldBlock(error)) {
+        return;
+      }
+      if (Interrupted(error)) {
+        continue;
+      }
+      Finish(client, "Failed to read websocket message, recv failed.", error);
+      return;
+    }
+    if (received == 0) {
+      Finish(client, "Failed to read websocket message, connection closed.");
+      return;
+    }
+    remaining -= received;
+    client->receive_buffer_.append(buffer, received);
+    if (!ParseHandshake(client) || !ParseFrames(client)) {
+      return;
+    }
+  }
+}
+
+// Consumes complete HTTP upgrade response lines until the blank line
+// confirms a 101 Switching Protocols response and transitions to kOpen.
+bool WebSocketTask::ParseHandshake(const Client &client) {
+  // Incomplete response lines stay buffered until the next read; oversized
+  // lines are rejected. The handshake has no explicit timeout.
+  while (client->GetState() == State::kHandshake) {
+    auto &buffer = client->receive_buffer_;
+    size_t end = buffer.find('\n');
+    if ((end == std::string::npos && buffer.size() >= 511) ||
+        (end != std::string::npos && end >= 511)) {
+      Finish(client, "Websocket Task: do_connect read header failed.");
+      return false;
+    }
+    if (end == std::string::npos) {
+      return true;
+    }
+    std::string line = buffer.substr(0, end + 1);
+    buffer.erase(0, end + 1);
+    /*
+    Reason why connect fails:
+    - Connection interruption:
+      When reading data, the connection may have been closed by the other party,
+    or the network may be interrupted, making it impossible to continue reading
+    data.
+    - Timeout:
+      If not enough data is received within the specified time, readline may
+    time out and return an error.
+    - Data format error:
+      If the data format sent by the other party does not meet the expectations
+    of readline, it may cause reading failure.
+    - Buffer overflow:
+      If the amount of data read exceeds the size of the buffer, it may cause
+    data loss or reading errors.
+    */
+    if (!client->received_status_) {
+      int status = 0;
+      if (line.size() < 10 ||
+          sscanf(line.c_str(), "HTTP/1.1 %d Switching Protocols\r\n",
+                 &status) != 1 ||
+          status != 101) {
+        Finish(client, "Websocket Task: do_connect Switching Protocol failed.");
+        return false;
+      }
+      client->received_status_ = true;
+    } else if (line[0] == '\r' || line[0] == '\n') {
+      if (stopping_.load() ||
+          !client->TryTransition(State::kHandshake, State::kOpen)) {
+        Finish(client);
+        return false;
+      }
+      client->OnOpen();
+    } else {
+      line.erase(line.find_last_not_of("\r\n") + 1);
+      LOGI(line);
+    }
   }
   return true;
 }
 
-bool WebSocketTask::do_read(std::string &msg) {
-  struct {
-    uint8_t flag_opcode;
-    uint8_t mask_payload_len;
-  } head;
-
-  if (!socket_guard_) {
-    onFailure("WebSocket do_read: socket_guard_ is nullptr.", kNullSocketGuard);
-    return false;
-  }
-
-  if (recv(socket_guard_->Get(), (char *)&head, sizeof(head), 0) !=
-      sizeof(head)) {
-    LOGE("failed to read websocket message");
-    onFailure(
-        "Failed to read WebSocket message header, incomplete read. recv error.",
-        GetErrorMessage());
-    return false;
-  }
-  if ((head.flag_opcode & 0x80) == 0) {  // FIN
-    LOGE("read_message not final fragment");
-    onFailure("Received non-final WebSocket message fragment, not supported.",
-              kUnexpectedOpcode);
-    return false;
-  }
-  const uint8_t flags = head.flag_opcode >> 4;
-  if ((head.mask_payload_len & 0x80) != 0) {  // masked payload
-    LOGE("read_message masked");
-    onFailure(
-        "Received unexpected masked WebSocket message payload from server.",
-        kUnexpectedMaskPayloadLen);
-    return false;
-  }
-  size_t payloadLen = head.mask_payload_len & 0x7f;
-  bool deflated = (flags & 4 /*FLAG_RSV1*/) != 0;
-  if (deflated) {
-    LOGE("deflated message unimplemented");
-    onFailure("Deflated message unimplemented.", kDeflatedMessageUnimplemented);
-    return false;
-  }
-
-  if (payloadLen == 126) {
-    uint8_t len[2];
-    recv(socket_guard_->Get(), (char *)&len, sizeof(len), 0);
-    payloadLen = (len[0] << 8) | len[1];
-  } else if (payloadLen == 127) {
-    uint8_t len[8];
-    recv(socket_guard_->Get(), (char *)&len, sizeof(len), 0);
-    payloadLen = (len[4] << 24) | (len[5] << 16) | (len[6] << 8) | len[7];
-  }
-
-  msg.resize(payloadLen);
-
-  if (static_cast<size_t>(recv(socket_guard_->Get(),
-                               const_cast<char *>(msg.data()), payloadLen,
-                               0)) != payloadLen) {
-    LOGE("failed to read websocket message");
-    onFailure("Failed to read websocket message, recv failed.",
-              GetErrorMessage());
-    return false;
+// Parses complete unmasked, unfragmented server WebSocket frames from the
+// receive buffer and dispatches each payload to the client listener.
+bool WebSocketTask::ParseFrames(const Client &client) {
+  auto &buffer = client->receive_buffer_;
+  while (client->GetState() == State::kOpen && buffer.size() >= 2) {
+    if (stopping_.load() || client->IsClosingOrClosed()) {
+      Finish(client);
+      return false;
+    }
+    const auto *bytes = reinterpret_cast<const uint8_t *>(buffer.data());
+    // FIN is bit 7 of the first byte; fragmented messages are unsupported.
+    if ((bytes[0] & 0x80) == 0) {
+      Finish(client,
+             "Received non-final WebSocket message fragment, not supported.",
+             kUnexpectedOpcode);
+      return false;
+    }
+    // MASK is bit 7 of the second byte; server frames must be unmasked.
+    if ((bytes[1] & 0x80) != 0) {
+      Finish(
+          client,
+          "Received unexpected masked WebSocket message payload from server.",
+          kUnexpectedMaskPayloadLen);
+      return false;
+    }
+    // RSV1 is bit 6 of the first byte; compressed messages are unsupported.
+    if ((bytes[0] & 0x40) != 0) {
+      Finish(client, "Deflated message unimplemented.",
+             kDeflatedMessageUnimplemented);
+      return false;
+    }
+    uint64_t length = bytes[1] & 0x7f;
+    size_t prefix_length = length == 126 ? 4 : length == 127 ? 10 : 2;
+    if (buffer.size() < prefix_length) {
+      return true;
+    }
+    if (prefix_length > 2) {
+      length = 0;
+      for (size_t index = 2; index < prefix_length; ++index) {
+        length = (length << 8) | bytes[index];
+      }
+    }
+    if (length > buffer.max_size() - prefix_length) {
+      Finish(client, "WebSocket message length exceeds available buffer size.",
+             kUnexpectedMaskPayloadLen);
+      return false;
+    }
+    if (buffer.size() - prefix_length < length) {
+      return true;
+    }
+    std::string message =
+        buffer.substr(prefix_length, static_cast<size_t>(length));
+    buffer.erase(0, prefix_length + static_cast<size_t>(length));
+    if (util::GetVerboseMessageLogLevel(message) ==
+        util::VerboseMessageLogLevel::kInfo) {
+      LOGI("[RX]:" << message);
+    }
+    if (!core::internal::ShouldDropIncomingByTargetFilter(message,
+                                                          "WebSocket") &&
+        client->listener_) {
+      client->listener_->OnMessage(client, message);
+    }
   }
   return true;
 }
 
-void WebSocketTask::onOpen() {
-  LOGI("WebSocketTask::onOpen");
-  if (stopping_.load(std::memory_order_relaxed)) {
+// Releases worker-owned socket and buffer state, transitions the client to
+// kClosed once, and notifies OnFailure or OnClosed based on the outcome.
+void WebSocketTask::Finish(Client client, const std::string &error,
+                           int error_code) {
+  State from = client->GetState();
+  if (from == State::kClosed) {
     return;
   }
-  is_connected_.store(true, std::memory_order_relaxed);
-  auto transceiver = transceiver_.lock();
-  if (transceiver) {
-    transceiver->delegate()->OnOpen(transceiver);
+  client->socket_.reset();
+  client->addresses_.clear();
+  client->receive_buffer_.clear();
+  client->send_buffer_.clear();
+  {
+    std::lock_guard<std::mutex> lock(commands_mutex_);
+    clients_.erase(std::remove(clients_.begin(), clients_.end(), client),
+                   clients_.end());
+  }
+  do {
+    from = client->GetState();
+    if (from == State::kClosed) {
+      return;
+    }
+  } while (!client->TryTransition(from, State::kClosed));
+  if (!error.empty() && !stopping_.load() && from != State::kClosing) {
+    LOGE("WebSocketTask failed: " << error << ", error_code: " << error_code);
+    client->OnFailure(from, error_code, error);
+  } else {
+    client->OnClosed(from);
   }
 }
 
-void WebSocketTask::onFailure(const std::string &error_message,
-                              int error_code) {
-  LOGI("WebSocketTask::onFailure with error_code.");
-  BeginTransportShutdown();
-  NotifyFailureOnce(error_message, error_code);
-  NotifyClosedOnce();
+#ifdef TESTING
+bool WebSocketTask::IsValidWebSocketUrlForTest(const std::string &url) {
+  ParsedWebSocketUrl parsed;
+  return ParseWebSocketUrl(util::decodeURIComponent(url), &parsed);
 }
 
-void WebSocketTask::NotifyFailureOnce(const std::string &error_message,
-                                      int error_code) {
-  bool expected = false;
-  if (!failure_reported_.compare_exchange_strong(expected, true,
-                                                 std::memory_order_acq_rel,
-                                                 std::memory_order_acquire)) {
-    return;
-  }
-  auto transceiver = transceiver_.lock();
-  if (transceiver) {
-    transceiver->delegate()->OnFailure(transceiver, error_message, error_code);
-  }
+std::string WebSocketTask::GetRequestTargetForTest(const std::string &url) {
+  ParsedWebSocketUrl parsed;
+  return ParseWebSocketUrl(util::decodeURIComponent(url), &parsed)
+             ? parsed.request_target
+             : std::string();
 }
+#endif
 
-void WebSocketTask::NotifyClosedOnce() {
-  bool expected = false;
-  // First gate ensures only one path can attempt close delivery. The
-  // subsequent is_connected_ exchange keeps the pre-open case silent, which is
-  // required for Stop/Failure-before-open races.
-  if (!closed_reported_.compare_exchange_strong(expected, true,
-                                                std::memory_order_acq_rel,
-                                                std::memory_order_acquire)) {
-    return;
-  }
-  if (!is_connected_.exchange(false, std::memory_order_relaxed)) {
-    return;
-  }
-  auto transceiver = transceiver_.lock();
-  if (transceiver) {
-    transceiver->delegate()->OnClosed(transceiver);
-  }
-}
-
-void WebSocketTask::onClose() {
-  LOGI("WebSocketTask::onClose with error_message.");
-  NotifyClosedOnce();
-}
-
-void WebSocketTask::onMessage(const std::string &msg) {
-  auto transceiver = transceiver_.lock();
-  if (transceiver) {
-    transceiver->delegate()->OnMessage(msg, transceiver);
-  }
-}
 }  // namespace net
 }  // namespace debugrouter

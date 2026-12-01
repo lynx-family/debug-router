@@ -8,6 +8,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -47,6 +48,12 @@ class SocketServerPosixTestPeer {
                                  std::shared_ptr<UsbClient> client) {
     std::lock_guard<std::mutex> lock(server.client_lock_);
     server.temp_usb_client_ = std::move(client);
+  }
+
+  static void SetCurrentClient(SocketServerPosix &server,
+                               std::shared_ptr<UsbClient> client) {
+    std::lock_guard<std::mutex> lock(server.client_lock_);
+    server.usb_client_ = std::move(client);
   }
 
   static void SubmitClientWork(const std::shared_ptr<UsbClient> &client,
@@ -209,6 +216,52 @@ TEST_F(SocketServerEnvironmentTest, RejectsInvalidPorts) {
     EXPECT_EQ(InitSocket(), kInvalidPort);
     EXPECT_EQ(SocketServerPosixTestPeer::SocketFd(server_), kInvalidSocket);
   }
+}
+
+TEST(SocketServerPosixTestSuite, DisconnectAllClientsKeepsListening) {
+  core::DebugRouterCore::GetInstance();
+  auto listener = std::make_shared<NoopListener>();
+  auto server = std::make_shared<SocketServerPosix>(listener);
+  StopServerOnExit stop_server(server);
+  uint16_t port = 0;
+  const int listener_socket = CreateLoopbackListener(port);
+  ASSERT_GE(listener_socket, 0);
+  SocketServerPosixTestPeer::AdoptListeningSocket(*server, listener_socket);
+
+  int current_sockets[2], pending_sockets[2];
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, current_sockets), 0);
+  base::SocketGuard current_peer(current_sockets[1]);
+  auto current = std::make_shared<UsbClient>(current_sockets[0]);
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, pending_sockets), 0);
+  base::SocketGuard pending_peer(pending_sockets[1]);
+  auto pending = std::make_shared<UsbClient>(pending_sockets[0]);
+  current->Init();
+  pending->Init();
+  SocketServerPosixTestPeer::SetCurrentClient(*server, current);
+  SocketServerPosixTestPeer::SetTemporaryClient(*server, pending);
+
+  server->DisconnectAllClients();
+  auto drained = std::make_shared<std::promise<void>>();
+  auto finished = drained->get_future();
+  SocketServerPosixTestPeer::SubmitCleanupWork(
+      *server, [drained]() { drained->set_value(); });
+  ASSERT_EQ(finished.wait_for(2s), std::future_status::ready);
+  for (int socket : {current_peer.Get(), pending_peer.Get()}) {
+    pollfd descriptor{socket, POLLIN, 0};
+    ASSERT_EQ(poll(&descriptor, 1, 2000), 1);
+    char byte;
+    EXPECT_EQ(recv(socket, &byte, 1, 0), 0);
+  }
+  EXPECT_EQ(SocketServerPosixTestPeer::SocketFd(*server), listener_socket);
+  base::SocketGuard next_peer(ConnectToPort(port));
+  ASSERT_GE(next_peer.Get(), 0);
+  SocketServerPosixTestPeer::AcceptOnce(*server);
+  server->StopServer();
+  auto callbacks_drained = std::make_shared<std::promise<void>>();
+  auto callbacks_finished = callbacks_drained->get_future();
+  thread::DebugRouterExecutor::GetInstance().Post(
+      [callbacks_drained]() { callbacks_drained->set_value(); });
+  ASSERT_EQ(callbacks_finished.wait_for(2s), std::future_status::ready);
 }
 
 TEST(SocketServerPosixTestSuite,

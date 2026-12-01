@@ -5,67 +5,82 @@
 #ifndef DEBUGROUTER_NATIVE_NET_WEBSOCKET_TASK_H_
 #define DEBUGROUTER_NATIVE_NET_WEBSOCKET_TASK_H_
 
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <map>
+#include <thread>
+#include <vector>
+
 #include "debug_router/native/base/socket_guard.h"
-#include "debug_router/native/core/message_transceiver.h"
-#include "debug_router/native/socket/work_thread_executor.h"
 
 namespace debugrouter {
 namespace net {
 
-// custom error for websocket
+class WebSocketClient;
+
 extern const int kParseUrlErrorCode;
-extern const int kNullSocketGuard;
 extern const int kUnexpectedOpcode;
 extern const int kUnexpectedMaskPayloadLen;
 extern const int kDeflatedMessageUnimplemented;
 
-class WebSocketTask : public base::WorkThreadExecutor {
+// One network I/O thread shared by all WebSocket connections in a manager.
+class WebSocketTask {
  public:
-  WebSocketTask(std::shared_ptr<core::MessageTransceiver> transceiver,
-                const std::string &url);
-  virtual ~WebSocketTask() override;
+  WebSocketTask();
+  // The owner must destroy the task outside its network thread.
+  ~WebSocketTask();
 
+  // Can be called once; a stopped task cannot be restarted.
+  bool Start();
+  bool Post(std::function<void()> command);
+  bool PostDelayed(std::function<void()> command,
+                   std::chrono::milliseconds delay);
+
+  // On the network thread this only requests shutdown. The owner subsequently
+  // calls Stop (or destroys the task) on another thread to join it.
   void Stop();
-  void Start();
-  void SendInternal(const std::string &data);
 
+  // For WebSocketClient
+  bool Connect(const std::shared_ptr<WebSocketClient> &client);
+  void Send(const std::shared_ptr<WebSocketClient> &client,
+            const std::string &data);
+  void Close(const std::shared_ptr<WebSocketClient> &client);
 #ifdef TESTING
-  void SetConnectedForTest(bool connected) {
-    is_connected_.store(connected, std::memory_order_relaxed);
-  }
-
-  void NotifyFailureForTest(const std::string &error_message, int error_code) {
-    onFailure(error_message, error_code);
-  }
-
-  void NotifyCloseForTest() { onClose(); }
-
   static bool IsValidWebSocketUrlForTest(const std::string &url);
   static std::string GetRequestTargetForTest(const std::string &url);
 #endif
 
  private:
-  void StartInternal();
-  void BeginTransportShutdown();
+  using Clock = std::chrono::steady_clock;
+  using Client = std::shared_ptr<WebSocketClient>;
 
-  bool do_connect();
-  bool do_read(std::string &msg);
+  bool InitWakeSockets();
+  void Wake();
+  void Run();
+  void ConnectInternal(const Client &client);
+  void ConnectNextAddress(const Client &client, int error_code);
+  void HandleEvents(const Client &client, short events);
+  void Read(const Client &client);
+  void Write(const Client &client);
+  bool ParseHandshake(const Client &client);
+  bool ParseFrames(const Client &client);
+  void Finish(Client client, const std::string &error = {}, int error_code = 0);
 
-  void NotifyFailureOnce(const std::string &error_message, int error_code);
-  void NotifyClosedOnce();
-  void onOpen();
-  void onFailure(const std::string &error_message, int error_code);
-  void onClose();
-  void onMessage(const std::string &msg);
-
- private:
-  std::weak_ptr<core::MessageTransceiver> transceiver_;
-  std::string url_;
-  std::unique_ptr<base::SocketGuard> socket_guard_;
-  std::atomic<bool> is_connected_ = {false};
-  std::atomic<bool> stopping_ = {false};
-  std::atomic<bool> failure_reported_ = {false};
-  std::atomic<bool> closed_reported_ = {false};
+  std::atomic<bool> stopping_{false};
+  std::mutex commands_mutex_;
+  std::multimap<Clock::time_point, std::function<void()>> commands_;
+  std::mutex stop_mutex_;
+  std::thread worker_;
+  std::thread::id worker_id_;
+  SocketType wake_read_ = socket_server::kInvalidSocket;
+  SocketType wake_write_ = socket_server::kInvalidSocket;
+#ifdef _WIN32
+  bool winsock_initialized_ = false;
+#endif
+  // Includes accepted attempts whose connect command has not run yet.
+  // Protected by commands_mutex_; connection resources remain worker-owned.
+  std::vector<Client> clients_;
 };
 
 }  // namespace net

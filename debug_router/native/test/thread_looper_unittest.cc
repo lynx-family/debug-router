@@ -5,6 +5,7 @@
 #include <atomic>
 #include <future>
 #include <memory>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -145,6 +146,18 @@ TEST(ThreadLooperTest, ConcurrentProducersExecuteEveryTask) {
   worker.join();
   EXPECT_EQ(completed, std::vector<int>(kProducers, kTasks));
 }
+
+#if __cpp_exceptions >= 199711L
+TEST(ThreadLooperTest, ContinuesAfterTaskThrowsException) {
+  ThreadLooper looper;
+  bool ran_after_throw = false;
+  looper.Post([]() { throw std::runtime_error("test exception"); });
+  looper.Post([&]() { ran_after_throw = true; });
+  looper.Post([&]() { looper.Stop(); });
+  looper.Run();
+  EXPECT_TRUE(ran_after_throw);
+}
+#endif
 
 }  // namespace thread
 }  // namespace debugrouter

@@ -5,14 +5,7 @@
 #ifndef DEBUGROUTER_NATIVE_CORE_DEBUG_ROUTER_CORE_H_
 #define DEBUGROUTER_NATIVE_CORE_DEBUG_ROUTER_CORE_H_
 
-#include <array>
-#include <atomic>
-#include <cstdint>
-#include <memory>
-#include <mutex>
 #include <shared_mutex>
-#include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -40,19 +33,6 @@ class DebugRouterCoreConcurrencyTest;
 #endif
 
 typedef enum { DISCONNECTED = -1, CONNECTING, CONNECTED } ConnectionState;
-// whether the connection is the first connection
-typedef enum {
-  UNINIT = -1,
-  FIRST_CONNECT,
-  NON_FIRST_CONNECT
-} WebSocketConnectType;
-
-#if ENABLE_MESSAGE_IMPL
-static constexpr size_t kTransceiverCount = 1;
-#else
-static constexpr size_t kTransceiverCount = 0;
-#endif
-
 class DebugRouterCore : public MessageTransceiverDelegate {
  public:
   friend class MessageHandlerCore;
@@ -181,9 +161,6 @@ class DebugRouterCore : public MessageTransceiverDelegate {
   std::shared_mutex message_handler_mutex_;
   friend class MessageHandlerCore;
   std::unordered_map<int32_t, std::shared_ptr<core::NativeTarget> > targets_;
-  std::string room_id_;
-  std::string server_url_;
-  std::string host_url_;
   std::unordered_map<std::string, std::shared_ptr<DebugRouterMessageHandler> >
       message_handlers_;
   std::unordered_map<std::string, std::string> app_info_;
@@ -197,25 +174,17 @@ class DebugRouterCore : public MessageTransceiverDelegate {
  private:
   bool ShouldServerRun();
   void UpdateServerState();
-  void Reconnect();
-  void Connect(const std::string &url, const std::string &room,
-               bool is_reconnect);
   std::atomic<ConnectionState> connection_state_;
   net::TransportManager transport_manager_;
   std::shared_ptr<MessageTransceiver> current_transceiver_;
-  std::array<std::shared_ptr<MessageTransceiver>, kTransceiverCount>
-      message_transceivers_;
   int32_t max_target_id_;
   std::unique_ptr<report::DebugRouterNativeReport> report_;
   std::unique_ptr<debugrouter::processor::Processor> processor_;
   std::vector<std::shared_ptr<core::DebugRouterStateListener> >
       state_listeners_;
-  std::atomic<int> retry_times_;
-  void TryToReconnect();
   void NotifyConnectStateByMessage(ConnectionState state);
   std::string GetConnectionStateMsg(ConnectionState state);
   std::atomic<int> handler_count_;
-  std::atomic<WebSocketConnectType> is_first_connect_;
   // Caches the last server state requested by UpdateServerState().
   std::atomic<bool> server_running_{false};
   // Ensures UpdateServerState() has at most one executor task in flight.
