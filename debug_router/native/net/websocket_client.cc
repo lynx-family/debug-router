@@ -4,81 +4,97 @@
 
 #include "debug_router/native/net/websocket_client.h"
 
-#include <memory>
+#include <utility>
 
-#include "debug_router/native/log/logging.h"
-
-// http://tools.ietf.org/html/rfc6455#section-5.2  Base Framing Protocol
-//
-//  0                   1                   2                   3
-//  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-// +-+-+-+-+-------+-+-------------+-------------------------------+
-// |F|R|R|R| opcode|M| Payload len |    Extended payload length    |
-// |I|S|S|S|  (4)  |A|     (7)     |             (16/64)           |
-// |N|V|V|V|       |S|             |   (if payload len==126/127)   |
-// | |1|2|3|       |K|             |                               |
-// +-+-+-+-+-------+-+-------------+ - - - - - - - - - - - - - - - +
-// |     Extended payload length continued, if payload len == 127  |
-// + - - - - - - - - - - - - - - - +-------------------------------+
-// |                               |Masking-key, if MASK set to 1  |
-// +-------------------------------+-------------------------------+
-// | Masking-key (continued)       |          Payload Data         |
-// +-------------------------------- - - - - - - - - - - - - - - - +
-// :                     Payload Data continued ...                :
-// + - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - +
-// |                     Payload Data continued ...                |
-// +---------------------------------------------------------------+
+#include "debug_router/native/net/websocket_task.h"
 
 namespace debugrouter {
 namespace net {
 
-WebSocketClient::WebSocketClient() {}
+WebSocketClient::WebSocketClient(const std::shared_ptr<WebSocketTask> &task,
+                                 std::string url, std::string room)
+    : task_(task), url_(std::move(url)), room_(std::move(room)) {}
 
-WebSocketClient::~WebSocketClient() { DisconnectInternal(); }
-
-void WebSocketClient::Init() { work_thread_.init(); }
+WebSocketClient::~WebSocketClient() = default;
 
 bool WebSocketClient::Connect(const std::string &url) {
-  LOGI("WebSocketClient::Connect, url=" << url);
-  auto self = std::static_pointer_cast<WebSocketClient>(shared_from_this());
-  work_thread_.submit([client_ptr = self, url]() {
-    client_ptr->DisconnectInternal();
-    client_ptr->ConnectInternal(url);
-  });
-  return true;
-}
-
-void WebSocketClient::ConnectInternal(const std::string &url) {
-  current_task_ = std::make_unique<WebSocketTask>(shared_from_this(), url);
-  current_task_->init();
-  current_task_->Start();
+  if (url != url_ || !TryTransition(State::kNew, State::kConnecting)) {
+    return false;
+  }
+  auto task = task_.lock();
+  if (task && task->Connect(std::static_pointer_cast<WebSocketClient>(
+                  shared_from_this()))) {
+    return true;
+  }
+  // A rejected attempt has no worker-owned resources to clean up.
+  if (!TryTransition(State::kConnecting, State::kClosed)) {
+    TryTransition(State::kClosing, State::kClosed);
+  }
+  return false;
 }
 
 void WebSocketClient::Disconnect() {
-  auto self = std::static_pointer_cast<WebSocketClient>(shared_from_this());
-  work_thread_.submit(
-      [client_ptr = self]() { client_ptr->DisconnectInternal(); });
+  for (;;) {
+    State from = GetState();
+    State to;
+    switch (from) {
+      case State::kNew:
+        to = State::kClosed;
+        break;
+      case State::kConnecting:
+      case State::kHandshake:
+      case State::kOpen:
+        to = State::kClosing;
+        break;
+      case State::kClosing:
+      case State::kClosed:
+        return;
+    }
+    if (!TryTransition(from, to)) {
+      continue;
+    }
+    if (from != State::kNew) {
+      if (auto task = task_.lock()) {
+        task->Close(
+            std::static_pointer_cast<WebSocketClient>(shared_from_this()));
+      }
+    }
+    return;
+  }
 }
 
-void WebSocketClient::DisconnectInternal() {
-  if (current_task_) {
-    current_task_->Stop();
-    LOGI("WebSocketClient::DisconnectInternal: current_task_->Stop() success.");
+void WebSocketClient::Send(const std::string &data) {
+  if (auto task = task_.lock()) {
+    task->Send(std::static_pointer_cast<WebSocketClient>(shared_from_this()),
+               data);
   }
-  current_task_.reset(nullptr);
 }
 
 core::ConnectionType WebSocketClient::GetType() {
   return core::ConnectionType::kWebSocket;
 }
 
-void WebSocketClient::Send(const std::string &data) {
-  auto self = std::static_pointer_cast<WebSocketClient>(shared_from_this());
-  work_thread_.submit([client_ptr = self, data]() {
-    if (client_ptr->current_task_) {
-      client_ptr->current_task_->SendInternal(data);
-    }
-  });
+void WebSocketClient::OnOpen() {
+  if (listener_) {
+    listener_->OnOpen(
+        std::static_pointer_cast<WebSocketClient>(shared_from_this()));
+  }
+}
+
+void WebSocketClient::OnClosed(State from) {
+  if (listener_) {
+    listener_->OnClosed(
+        std::static_pointer_cast<WebSocketClient>(shared_from_this()), from);
+  }
+}
+
+void WebSocketClient::OnFailure(State from, int32_t code,
+                                const std::string &info) {
+  if (listener_) {
+    listener_->OnFailure(
+        std::static_pointer_cast<WebSocketClient>(shared_from_this()), from,
+        code, info);
+  }
 }
 
 }  // namespace net

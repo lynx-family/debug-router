@@ -4,11 +4,7 @@
 
 #include "debug_router/native/core/debug_router_core.h"
 
-#include <chrono>
-#include <thread>
-
 #include "debug_router/native/base/no_destructor.h"
-#include "debug_router/native/core/debug_router_config.h"
 #include "debug_router/native/core/debug_router_message_handler.h"
 #include "debug_router/native/core/debug_router_state_listener.h"
 #include "debug_router/native/core/native_target.h"
@@ -30,7 +26,7 @@ class MessageHandlerCore : public processor::MessageHandler {
   MessageHandlerCore() {}
 
   std::string GetRoomId() override {
-    return DebugRouterCore::GetInstance().room_id_;
+    return DebugRouterCore::GetInstance().GetRoomId();
   }
 
   std::unordered_map<std::string, std::string> GetClientInfo() override {
@@ -183,18 +179,21 @@ DebugRouterCore::DebugRouterCore()
       max_target_id_(0),
       report_(nullptr),
       processor_(nullptr),
-      retry_times_(0),
-      handler_count_(1),
-      is_first_connect_(UNINIT) {
-#if ENABLE_MESSAGE_IMPL
-  size_t transceiver_count = 0;
-  auto websocket_client = std::make_shared<net::WebSocketClient>();
-  message_transceivers_[transceiver_count++] = websocket_client;
-
-  websocket_client->Init();
-  websocket_client->SetDelegate(this);
-  transport_manager_.Init(this);
-#endif
+      handler_count_(1) {
+  transport_manager_.Init(
+      this,
+      [this](const std::string& event, const std::string& category) {
+        Report(event, category, "", "");
+      },
+      [this](bool connecting) {
+        // intermediate state, need to be deleted after connection is refactored
+        if (connecting && current_transceiver_) {
+          transport_manager_.Disconnect(current_transceiver_);
+          current_transceiver_ = nullptr;
+        }
+        connection_state_.store(connecting ? CONNECTING : DISCONNECTED,
+                                std::memory_order_relaxed);
+      });
   std::unique_ptr<processor::MessageHandler> handler =
       std::make_unique<MessageHandlerCore>();
   processor_ = std::make_unique<processor::Processor>(std::move(handler));
@@ -207,7 +206,7 @@ void DebugRouterCore::SetReportDelegate(
 }
 
 void DebugRouterCore::Connect(const std::string& url, const std::string& room) {
-  Connect(url, room, false);
+  transport_manager_.ConnectWebSocket(url, room);
 }
 
 ConnectionState DebugRouterCore::GetConnectionState() {
@@ -215,13 +214,9 @@ ConnectionState DebugRouterCore::GetConnectionState() {
 }
 
 void DebugRouterCore::Disconnect() {
-  if (connection_state_.load(std::memory_order_relaxed) != DISCONNECTED) {
-    LOGI("Disconnect");
-    if (current_transceiver_) {
-      current_transceiver_->Disconnect();
-      current_transceiver_ = nullptr;
-    }
-  }
+  transport_manager_.DisconnectAll();
+  current_transceiver_ = nullptr;
+  connection_state_.store(DISCONNECTED, std::memory_order_relaxed);
 }
 
 void DebugRouterCore::ConnectAsync(const std::string& url,
@@ -232,64 +227,6 @@ void DebugRouterCore::ConnectAsync(const std::string& url,
 
 void DebugRouterCore::DisconnectAsync() {
   thread::DebugRouterExecutor::GetInstance().Post([=]() { Disconnect(); });
-}
-
-void DebugRouterCore::Reconnect() {
-  if (!server_url_.empty() && !room_id_.empty()) {
-    LOGW("Reconnect, retry_times="
-         << retry_times_.load(std::memory_order_relaxed)
-         << ", url=" << server_url_ << ", room=" << room_id_);
-    Connect(server_url_, room_id_, true);
-  }
-}
-
-void DebugRouterCore::Connect(const std::string& url, const std::string& room,
-                              bool is_reconnect) {
-  std::string curr_host_ = "";
-  std::size_t pos = url.find("page/android");
-  if (pos != std::string::npos) {
-    curr_host_ = url.substr(0, pos + 12);
-  }
-  LOGI("Connect, reconnect=" << is_reconnect << ", url=" << url
-                             << ", room=" << room << ", last_host=" << host_url_
-                             << ", last_room=" << GetRoomId());
-
-  Json::Value catagaryJson;
-  catagaryJson["url"] = url;
-  catagaryJson["room"] = room;
-  if (room == GetRoomId() && curr_host_ == host_url_ &&
-      GetConnectionState() != DISCONNECTED) {
-    catagaryJson["attribution"] = "User Incorrect Call";
-    std::string catagary = catagaryJson.toStyledString();
-    LOGW("Connect skipped, same host and room are already active");
-    Report("RedundantConnect", catagary, "", "");
-    return;
-  }
-
-  // report all connect event.
-  std::string catagary = catagaryJson.toStyledString();
-  if (is_reconnect) {
-    LOGI("is_reconnect");
-    Report("Reconnect", catagary, "", "");
-  } else {
-    LOGI("is_first_connect");
-    is_first_connect_.store(FIRST_CONNECT);
-    retry_times_.store(0, std::memory_order_relaxed);
-    Report("Connect", catagary, "", "");
-  }
-
-  LOGI(
-      "connect. retry times: " << retry_times_.load(std::memory_order_relaxed));
-  Disconnect();
-  connection_state_.store(CONNECTING, std::memory_order_relaxed);
-  for (size_t i = 0; i < kTransceiverCount; ++i) {
-    if (message_transceivers_[i]->Connect(url)) {
-      break;
-    }
-  }
-  host_url_ = curr_host_;
-  server_url_ = url;
-  room_id_ = room;
 }
 
 void DebugRouterCore::Send(const std::string& message) {
@@ -435,7 +372,7 @@ void DebugRouterCore::OnOpen(
     if (current_transceiver_ == transceiver) {
       return;
     } else if (current_transceiver_ != nullptr) {
-      current_transceiver_->Disconnect();
+      transport_manager_.Disconnect(current_transceiver_);
     }
   }
   LOGI("DebugRouterCore: onOpen.");
@@ -444,24 +381,9 @@ void DebugRouterCore::OnOpen(
   NotifyConnectStateByMessage(CONNECTED);
   ConnectionType connect_type = current_transceiver_->GetType();
   if (connect_type == ConnectionType::kUsb) {
-    host_url_ = "";
-    server_url_ = "";
-    room_id_ = "";
+    transport_manager_.CancelLatestWebSocketDial(/*clear_latest=*/true);
     Json::Value catagaryJson;
     catagaryJson["connect_type"] = "usb";
-    std::string catagary = catagaryJson.toStyledString();
-    Report("OnOpen", catagary, "", "");
-  } else if (is_first_connect_.load() == FIRST_CONNECT) {
-    Json::Value catagaryJson;
-    catagaryJson["connect_type"] = "websocket";
-    catagaryJson["is_first_connect"] = "true";
-    std::string catagary = catagaryJson.toStyledString();
-    Report("OnOpen", catagary, "", "");
-    is_first_connect_.store(NON_FIRST_CONNECT);
-  } else {
-    Json::Value catagaryJson;
-    catagaryJson["connect_type"] = "websocket";
-    catagaryJson["is_first_connect"] = "false";
     std::string catagary = catagaryJson.toStyledString();
     Report("OnOpen", catagary, "", "");
   }
@@ -488,8 +410,7 @@ void DebugRouterCore::OnClosed(
   current_transceiver_ = nullptr;
   NotifyConnectStateByMessage(DISCONNECTED);
   if (transceiver->GetType() == ConnectionType::kUsb ||
-      (transceiver->GetType() == ConnectionType::kWebSocket &&
-       retry_times_.load(std::memory_order_relaxed) >= 3)) {
+      transport_manager_.ShouldNotifyWebSocketTermination(transceiver)) {
     std::vector<std::shared_ptr<DebugRouterStateListener>> listeners;
     {
       std::shared_lock lock(state_listeners_mutex_);
@@ -498,19 +419,6 @@ void DebugRouterCore::OnClosed(
 
     for (const auto& listener : listeners) {
       listener->OnClose(-1, "unknown reason");
-    }
-  }
-
-  if (transceiver->GetType() == ConnectionType::kWebSocket) {
-    if (current_transceiver_ == nullptr ||
-        current_transceiver_->GetType() == ConnectionType::kWebSocket) {
-      std::string result = DebugRouterConfigs::GetInstance().GetConfig(
-          kForbidReconnectWhenClose, "false");
-      if (result == "true") {
-        LOGW("Reconnect skipped after close by config");
-        return;
-      }
-      TryToReconnect();
     }
   }
 }
@@ -525,30 +433,10 @@ void DebugRouterCore::OnFailure(
     return;
   }
 
-  if (current_transceiver_ != nullptr) {
-    if (current_transceiver_->GetType() == ConnectionType::kUsb) {
-      Json::Value catagaryJson;
-      catagaryJson["connect_type"] = "usb";
-      catagaryJson["error_code"] = error_code;
-      catagaryJson["error_msg"] = error_message;
-      std::string catagary = catagaryJson.toStyledString();
-      Report("OnFailure", catagary, "", "");
-    } else {
-      Json::Value catagaryJson;
-      catagaryJson["connect_type"] = "websocket";
-      catagaryJson["error_code"] = error_code;
-      catagaryJson["error_msg"] = error_message;
-      std::string catagary = catagaryJson.toStyledString();
-      Report("OnFailure", catagary, "", "");
-    }
-  } else {
+  if (transceiver->GetType() == ConnectionType::kUsb) {
     Json::Value catagaryJson;
-    catagaryJson["connect_type"] = "none";
+    catagaryJson["connect_type"] = "usb";
     catagaryJson["error_code"] = error_code;
-    if (is_first_connect_.load() == FIRST_CONNECT) {
-      is_first_connect_.store(NON_FIRST_CONNECT);
-      catagaryJson["is_websocket_first_connect"] = "true";
-    }
     catagaryJson["error_msg"] = error_message;
     std::string catagary = catagaryJson.toStyledString();
     Report("OnFailure", catagary, "", "");
@@ -558,8 +446,7 @@ void DebugRouterCore::OnFailure(
   NotifyConnectStateByMessage(DISCONNECTED);
 
   if (transceiver->GetType() == ConnectionType::kUsb ||
-      (transceiver->GetType() == ConnectionType::kWebSocket &&
-       retry_times_.load(std::memory_order_relaxed) >= 3)) {
+      transport_manager_.ShouldNotifyWebSocketTermination(transceiver)) {
     std::vector<std::shared_ptr<DebugRouterStateListener>> listeners;
     {
       std::shared_lock lock(state_listeners_mutex_);
@@ -569,13 +456,6 @@ void DebugRouterCore::OnFailure(
     for (const auto& listener : listeners) {
       // TODO(zhoumingsong.smile): add more details
       listener->OnError(error_message);
-    }
-  }
-
-  if (transceiver->GetType() == ConnectionType::kWebSocket) {
-    if (current_transceiver_ == nullptr ||
-        current_transceiver_->GetType() == ConnectionType::kWebSocket) {
-      TryToReconnect();
     }
   }
 }
@@ -605,10 +485,7 @@ void DebugRouterCore::ProcessMessageForTest(const std::string& message) {
 }
 #endif
 
-DebugRouterCore::~DebugRouterCore() {
-  // TODO(zhoumingsong.smile): Stop websocketClient's thread
-  // It's not a good way to do this
-}
+DebugRouterCore::~DebugRouterCore() { transport_manager_.ShutdownWebSockets(); }
 
 int DebugRouterCore::AddGlobalHandler(DebugRouterGlobalHandler* handler) {
   return AddGlobalHandler(std::shared_ptr<DebugRouterGlobalHandler>(
@@ -724,8 +601,15 @@ bool DebugRouterCore::IsValidSchema(const std::string& schema) {
   return schema.find("remote_debug_lynx") != std::string::npos;
 }
 
-std::string DebugRouterCore::GetRoomId() { return room_id_; }
-std::string DebugRouterCore::GetServerUrl() { return server_url_; }
+std::string DebugRouterCore::GetRoomId() {
+  auto client = transport_manager_.GetLatestWebSocketClient();
+  return client ? client->GetRoomId() : "";
+}
+
+std::string DebugRouterCore::GetServerUrl() {
+  auto client = transport_manager_.GetLatestWebSocketClient();
+  return client ? client->GetServerUrl() : "";
+}
 
 bool DebugRouterCore::HandleSchema(const std::string& encode_schema) {
   std::string url, room;
@@ -812,18 +696,6 @@ void DebugRouterCore::AddStateListener(
   }
   std::unique_lock lock(state_listeners_mutex_);
   state_listeners_.push_back(listener);
-}
-
-void DebugRouterCore::TryToReconnect() {
-  if (retry_times_.load(std::memory_order_relaxed) < 3) {
-    retry_times_.fetch_add(1);
-    LOGI("try to reconnect: " << retry_times_.load(std::memory_order_relaxed));
-
-    thread::DebugRouterExecutor::GetInstance().Post([=]() {
-      std::this_thread::sleep_for(std::chrono::milliseconds(2000));
-      Reconnect();
-    });
-  }
 }
 
 bool DebugRouterCore::IsConnected() {

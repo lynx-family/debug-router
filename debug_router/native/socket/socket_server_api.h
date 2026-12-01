@@ -34,6 +34,7 @@ class SocketServer : public std::enable_shared_from_this<SocketServer> {
   bool Send(const std::shared_ptr<UsbClient> &client,
             const std::string &message);
   void Disconnect(const std::shared_ptr<UsbClient> &client);
+  void DisconnectAllClients();
 
 #if defined(DEBUGROUTER_ENABLE_IOS_USB_START_PORT)
   bool SetStartPort(int32_t start_port);

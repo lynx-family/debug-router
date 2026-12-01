@@ -71,7 +71,14 @@ unittest_set("example_testset") {
 }
 
 unit_test("example_unittest") {
-  defines = [ "TESTING=1" ]
+  if (is_linux && is_clang && !use_flutter_cxx) {
+    # Use the same exception unwinder as libstdc++.
+    ldflags = [ "--unwindlib=libgcc" ]
+  }
+  defines = [
+    "ENABLE_MESSAGE_IMPL=1",
+    "TESTING=1",
+  ]
   include_dirs = [ "//third_party/jsoncpp/include" ]
   sources = [
     "count_down_latch_unittest.cc",

@@ -3,6 +3,7 @@
 // LICENSE file in the root directory of this source tree.
 
 #include <chrono>
+#include <utility>
 
 #include "debug_router/native/socket/socket_server_type.h"
 #ifdef _WIN32
@@ -361,6 +362,22 @@ void SocketServer::Disconnect(const std::shared_ptr<UsbClient> &client) {
     LOGI("SocketServerApi Disconnect: stop curr client.");
     ScheduleClientStop(client);
   });
+}
+
+void SocketServer::DisconnectAllClients() {
+  std::shared_ptr<UsbClient> current_client;
+  std::shared_ptr<UsbClient> pending_client;
+  {
+    std::lock_guard<std::mutex> lock(client_lock_);
+    current_client = std::move(usb_client_);
+    pending_client = std::move(temp_usb_client_);
+  }
+  if (current_client) {
+    ScheduleClientStop(current_client);
+  }
+  if (pending_client && pending_client != current_client) {
+    ScheduleClientStop(pending_client);
+  }
 }
 
 SocketServer::~SocketServer() {

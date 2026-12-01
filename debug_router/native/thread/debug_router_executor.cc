@@ -4,8 +4,11 @@
 
 #include "debug_router/native/thread/debug_router_executor.h"
 
+#include <exception>
 #include <iostream>
 #include <utility>
+
+#include "debug_router/native/log/logging.h"
 
 namespace debugrouter {
 namespace thread {
@@ -59,7 +62,17 @@ void ThreadLooper::Run() {
       work = std::move(queue_.front());
       queue_.pop();
     }
-    work();
+#if __cpp_exceptions >= 199711L
+    try {
+#endif
+      work();
+#if __cpp_exceptions >= 199711L
+    } catch (const std::exception &e) {
+      LOGE("ThreadLooper::Run work() failed: " << e.what());
+    } catch (...) {
+      LOGE("ThreadLooper::Run work() failed with unknown exception");
+    }
+#endif
   }
 }
 
