@@ -25,6 +25,24 @@ class MessageHandlerCore : public processor::MessageHandler {
  public:
   MessageHandlerCore() {}
 
+  static void DispatchGlobalMessage(const std::string& type,
+                                    const std::string& message) {
+    std::vector<std::shared_ptr<DebugRouterGlobalHandler>> handlers;
+    {
+      std::shared_lock lock(
+          DebugRouterCore::GetInstance().global_handler_mutex_);
+      const auto& global_handler_map =
+          DebugRouterCore::GetInstance().global_handler_map_;
+      handlers.reserve(global_handler_map.size());
+      for (auto it : global_handler_map) {
+        handlers.push_back(it.second);
+      }
+    }
+    for (const auto& handler : handlers) {
+      handler->OnMessage(message, type);
+    }
+  }
+
   std::string GetRoomId() override {
     return DebugRouterCore::GetInstance().GetRoomId();
   }
@@ -79,20 +97,7 @@ class MessageHandlerCore : public processor::MessageHandler {
   void OnMessage(const std::string& type, int target_id,
                  const std::string& message) override {
     if (target_id < 0) {
-      std::vector<std::shared_ptr<DebugRouterGlobalHandler>> handlers;
-      {
-        std::shared_lock lock(
-            DebugRouterCore::GetInstance().global_handler_mutex_);
-        const auto& global_handler_map =
-            DebugRouterCore::GetInstance().global_handler_map_;
-        handlers.reserve(global_handler_map.size());
-        for (auto it : global_handler_map) {
-          handlers.push_back(it.second);
-        }
-      }
-      for (const auto& handler : handlers) {
-        handler->OnMessage(message, type);
-      }
+      DispatchGlobalMessage(type, message);
       return;
     }
 
@@ -378,8 +383,8 @@ void DebugRouterCore::OnOpen(
   LOGI("DebugRouterCore: onOpen.");
   current_transceiver_ = transceiver;
   connection_state_.store(CONNECTED, std::memory_order_relaxed);
-  NotifyConnectStateByMessage(CONNECTED);
   ConnectionType connect_type = current_transceiver_->GetType();
+  NotifyConnectStateByMessage(CONNECTED);
   if (connect_type == ConnectionType::kUsb) {
     transport_manager_.CancelLatestWebSocketDial(/*clear_latest=*/true);
     Json::Value catagaryJson;
@@ -727,27 +732,16 @@ void DebugRouterCore::NotifyConnectStateByMessage(ConnectionState state) {
   if (state_msg.empty()) {
     return;
   }
-  processor_->Process(state_msg);
+  MessageHandlerCore::DispatchGlobalMessage("DebugRouter", state_msg);
 }
 
-// Obsoleted legacy protocol: session_id = -1 means global.
 std::string DebugRouterCore::GetConnectionStateMsg(ConnectionState state) {
   if (state == CONNECTED) {
-    return "{\"event\": \"Customized\",\"data\": {\"type\": "
-           "\"DebugRouter\",\"data\": "
-           "{\"client_id\": -1,\"session_id\": -1,\"message\": {\"id\": "
-           "-1,\"method\": "
-           "\"DebugRouter.State\",\"params\": {\"ConnectState\": "
-           "1}}},\"sender\": "
-           "-1}}";
+    return "{\"id\":-1,\"method\":\"DebugRouter.State\","
+           "\"params\":{\"ConnectState\":1}}\n";
   } else if (state == DISCONNECTED) {
-    return "{\"event\": \"Customized\",\"data\": {\"type\": "
-           "\"DebugRouter\",\"data\": "
-           "{\"client_id\": -1,\"session_id\": -1,\"message\": {\"id\": "
-           "-1,\"method\": "
-           "\"DebugRouter.State\",\"params\": {\"ConnectState\": "
-           "0}}},\"sender\": "
-           "-1}}";
+    return "{\"id\":-1,\"method\":\"DebugRouter.State\","
+           "\"params\":{\"ConnectState\":0}}\n";
   } else {
     return "";
   }
