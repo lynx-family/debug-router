@@ -4,6 +4,8 @@
 
 #include "debug_router/native/processor/processor.h"
 
+#include <utility>
+
 #include "debug_router/native/log/logging.h"
 #include "debug_router/native/protocol/events.h"
 #include "json/reader.h"
@@ -14,8 +16,9 @@ namespace processor {
 const char *kDebugRouterErrorMessage = "DebugRouterError";
 const int kDebugRouterErrorCode = -3;
 
-Processor::Processor(std::unique_ptr<MessageHandler> message_handler)
-    : message_handler_(std::move(message_handler)), is_reconnect_(false) {}
+Processor::Processor(core::MessageTransceiverPtr connection,
+                     MessageHandler *message_handler)
+    : connection_(std::move(connection)), message_handler_(message_handler) {}
 
 void Processor::Process(const std::string &message) {
   Json::Reader reader;
@@ -46,9 +49,10 @@ void Processor::process(const Json::Value &root) {
   if (body->IsProtocolBody4Init()) {
     auto init_data = body->AsInit();
     client_id_ = init_data->client_id_;
+    negotiated_version_ = init_data->negotiated_version_;
     if (client_id_ > 0) {
       LOGI("registerDevice");
-      registerDevice(init_data->negotiated_version_);
+      registerDevice();
     }
   } else if (body->IsProtocolBody4Registered()) {
     LOGI("joinRoom");
@@ -132,30 +136,21 @@ std::string Processor::WrapCustomizedMessage(const std::string &type,
 
 void Processor::FlushTargetList() { targetList(); }
 
-void Processor::SetIsReconnect(bool is_reconnect) {
-  is_reconnect_ = is_reconnect;
-}
-
-void Processor::registerDevice(
-    const std::optional<protocol::ProtocolVersion> &negotiated_version) {
+void Processor::registerDevice() {
   if (message_handler_) {
     std::shared_ptr<protocol::RemoteDebugProtocolBody> body =
         protocol::RemoteDebugProtocol::CreateProtocolBody4Register(
-            client_id_, message_handler_->GetClientInfo(), is_reconnect_,
-            negotiated_version);
-    message_handler_->SendMessage(
-        protocol::RemoteDebugProtocol::Stringify(body));
+            client_id_, message_handler_->GetClientInfo(), false,
+            negotiated_version_);
+    connection_->Send(protocol::RemoteDebugProtocol::Stringify(body));
   }
 }
 
 void Processor::joinRoom() {
-  if (message_handler_) {
-    std::shared_ptr<protocol::RemoteDebugProtocolBody> body =
-        protocol::RemoteDebugProtocol::CreateProtocolBody4JoinRoom(
-            message_handler_->GetRoomId());
-    message_handler_->SendMessage(
-        protocol::RemoteDebugProtocol::Stringify(body));
-  }
+  std::shared_ptr<protocol::RemoteDebugProtocolBody> body =
+      protocol::RemoteDebugProtocol::CreateProtocolBody4JoinRoom(
+          connection_->GetRoomId());
+  connection_->Send(protocol::RemoteDebugProtocol::Stringify(body));
 }
 
 void Processor::reportError(const std::string &error) {
@@ -193,8 +188,7 @@ void Processor::targetList() {
         protocol::RemoteDebugProtocol::CreateProtocolBody4Custom(
             protocol::kRemoteDebugProtocolBodyData4Custom4TargetList,
             client_id_, std::move(target_list));
-    message_handler_->SendMessage(
-        protocol::RemoteDebugProtocol::Stringify(body));
+    connection_->Send(protocol::RemoteDebugProtocol::Stringify(body));
   }
 }
 
@@ -204,8 +198,7 @@ void Processor::changeRoomServer(const std::string &url,
     std::shared_ptr<protocol::RemoteDebugProtocolBody> body =
         protocol::RemoteDebugProtocol::CreateProtocolBody4ChangeRoomServerAck(
             client_id_);
-    message_handler_->SendMessage(
-        protocol::RemoteDebugProtocol::Stringify(body));
+    connection_->Send(protocol::RemoteDebugProtocol::Stringify(body));
 
     message_handler_->ChangeRoomServer(url, room);
   }
@@ -249,14 +242,13 @@ void Processor::HandleAppAction(
           protocol::kRemoteDebugProtocolBodyData4Custom4MessageHandler,
           custom_data->client_id_, app_protocol_data);
 
-  message_handler_->SendMessage(
-      protocol::RemoteDebugProtocol::Stringify(body_result));
+  connection_->Send(protocol::RemoteDebugProtocol::Stringify(body_result));
 }
 
 void Processor::processMessage(const std::string &type, int target_id,
                                const std::string &message) {
   if (message_handler_) {
-    message_handler_->OnMessage(type, target_id, message);
+    message_handler_->OnMessage(connection_, type, target_id, message);
   }
 }
 

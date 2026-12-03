@@ -17,6 +17,14 @@
 namespace debugrouter {
 namespace core {
 
+class TestTransceiver final : public MessageTransceiver {
+ public:
+  bool Connect(const std::string&) override { return false; }
+  void Disconnect() override {}
+  void Send(const std::string&) override {}
+  ConnectionType GetType() override { return ConnectionType::kWebSocket; }
+};
+
 class TestGlobalHandler : public DebugRouterGlobalHandler {
  public:
   virtual ~TestGlobalHandler() = default;
@@ -207,8 +215,10 @@ TEST_F(DebugRouterCoreConcurrencyTest,
       }
     }
   })";
-  std::thread dispatch_thread(
-      [this, &message]() { core_->ProcessMessageForTest(message); });
+  auto source = std::make_shared<TestTransceiver>();
+  std::thread dispatch_thread([this, &message, source]() {
+    core_->ProcessMessageForTest(source, message);
+  });
 
   bool callback_started = handler_ptr->WaitForCallbackToStart();
   if (!callback_started) {
