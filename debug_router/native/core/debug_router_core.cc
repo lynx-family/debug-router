@@ -21,6 +21,8 @@ namespace debugrouter {
 
 namespace core {
 
+// Legacy handler callbacks do not yet receive the source connection.
+// intermediate state, need to be deleted after connection is refactored
 class MessageHandlerCore : public processor::MessageHandler {
  public:
   MessageHandlerCore() {}
@@ -41,10 +43,6 @@ class MessageHandlerCore : public processor::MessageHandler {
     for (const auto& handler : handlers) {
       handler->OnMessage(message, type);
     }
-  }
-
-  std::string GetRoomId() override {
-    return DebugRouterCore::GetInstance().GetRoomId();
   }
 
   std::unordered_map<std::string, std::string> GetClientInfo() override {
@@ -94,8 +92,8 @@ class MessageHandlerCore : public processor::MessageHandler {
     }
   }
 
-  void OnMessage(const std::string& type, int target_id,
-                 const std::string& message) override {
+  void OnMessage(const MessageTransceiverPtr&, const std::string& type,
+                 int target_id, const std::string& message) override {
     if (target_id < 0) {
       DispatchGlobalMessage(type, message);
       return;
@@ -144,10 +142,6 @@ class MessageHandlerCore : public processor::MessageHandler {
     }
   }
 
-  void SendMessage(const std::string& message) override {
-    DebugRouterCore::GetInstance().Send(message);
-  }
-
   void OpenCard(const std::string& url) override {
     std::vector<std::shared_ptr<DebugRouterGlobalHandler>> handlers;
     {
@@ -180,10 +174,11 @@ DebugRouterCore& DebugRouterCore::GetInstance() {
 
 DebugRouterCore::DebugRouterCore()
     : connection_state_(DISCONNECTED),
-      current_transceiver_(nullptr),
       max_target_id_(0),
       report_(nullptr),
-      processor_(nullptr),
+      message_handler_(std::make_unique<MessageHandlerCore>()),
+      current_transceiver_(nullptr),
+      current_processor_(nullptr),
       handler_count_(1) {
   transport_manager_.Init(
       this,
@@ -194,14 +189,14 @@ DebugRouterCore::DebugRouterCore()
         // intermediate state, need to be deleted after connection is refactored
         if (connecting && current_transceiver_) {
           transport_manager_.Disconnect(current_transceiver_);
-          current_transceiver_ = nullptr;
         }
         connection_state_.store(connecting ? CONNECTING : DISCONNECTED,
                                 std::memory_order_relaxed);
+        if (connecting) {
+          current_processor_.reset();
+          current_transceiver_ = nullptr;
+        }
       });
-  std::unique_ptr<processor::MessageHandler> handler =
-      std::make_unique<MessageHandlerCore>();
-  processor_ = std::make_unique<processor::Processor>(std::move(handler));
   thread::DebugRouterExecutor::GetInstance().Start();
 }
 
@@ -220,8 +215,9 @@ ConnectionState DebugRouterCore::GetConnectionState() {
 
 void DebugRouterCore::Disconnect() {
   transport_manager_.DisconnectAll();
-  current_transceiver_ = nullptr;
   connection_state_.store(DISCONNECTED, std::memory_order_relaxed);
+  current_processor_.reset();
+  current_transceiver_ = nullptr;
 }
 
 void DebugRouterCore::ConnectAsync(const std::string& url,
@@ -255,9 +251,14 @@ void DebugRouterCore::SendData(const std::string& data, const std::string& type,
         !isActiveTarget(target_id)) {
       return;
     }
-    std::string message = processor_->WrapCustomizedMessage(
+    auto connection = current_transceiver_;
+    auto processor = current_processor_;
+    if (!connection || !processor) {
+      return;
+    }
+    std::string message = processor->WrapCustomizedMessage(
         type, target_id, data, mark, is_object);
-    Send(message);
+    connection->Send(message);
   }
 }
 
@@ -280,7 +281,9 @@ int32_t DebugRouterCore::Plug(
   }
   LOGI("plug target: " << max_target_id_);
   if (connection_state_.load(std::memory_order_relaxed) == CONNECTED) {
-    processor_->FlushTargetList();
+    if (auto processor = current_processor_) {
+      processor->FlushTargetList();
+    }
   }
   NotifyConnectStateByMessage(GetConnectionState());
   {
@@ -345,7 +348,9 @@ void DebugRouterCore::Pull(int32_t target_id_) {
     targets_.erase(target_id_);
   }
   if (connection_state_.load(std::memory_order_relaxed) == CONNECTED) {
-    processor_->FlushTargetList();
+    if (auto processor = current_processor_) {
+      processor->FlushTargetList();
+    }
   }
   {
     std::vector<std::shared_ptr<DebugRouterTargetHandler>> handlers;
@@ -371,8 +376,7 @@ void DebugRouterCore::Report(const std::string& eventName,
   }
 }
 
-void DebugRouterCore::OnOpen(
-    const std::shared_ptr<MessageTransceiver>& transceiver) {
+void DebugRouterCore::OnOpen(const MessageTransceiverPtr& transceiver) {
   if (connection_state_.load(std::memory_order_relaxed) == CONNECTED) {
     if (current_transceiver_ == transceiver) {
       return;
@@ -382,6 +386,8 @@ void DebugRouterCore::OnOpen(
   }
   LOGI("DebugRouterCore: onOpen.");
   current_transceiver_ = transceiver;
+  current_processor_ = std::make_shared<processor::Processor>(
+      transceiver, message_handler_.get());
   connection_state_.store(CONNECTED, std::memory_order_relaxed);
   ConnectionType connect_type = current_transceiver_->GetType();
   NotifyConnectStateByMessage(CONNECTED);
@@ -404,14 +410,14 @@ void DebugRouterCore::OnOpen(
   }
 }
 
-void DebugRouterCore::OnClosed(
-    const std::shared_ptr<MessageTransceiver>& transceiver) {
+void DebugRouterCore::OnClosed(const MessageTransceiverPtr& transceiver) {
   LOGI("DebugRouterCore: onClosed.");
   if (transceiver != current_transceiver_ ||
       connection_state_.load(std::memory_order_relaxed) == DISCONNECTED) {
     return;
   }
   connection_state_.store(DISCONNECTED, std::memory_order_relaxed);
+  current_processor_.reset();
   current_transceiver_ = nullptr;
   NotifyConnectStateByMessage(DISCONNECTED);
   if (transceiver->GetType() == ConnectionType::kUsb ||
@@ -428,9 +434,9 @@ void DebugRouterCore::OnClosed(
   }
 }
 
-void DebugRouterCore::OnFailure(
-    const std::shared_ptr<MessageTransceiver>& transceiver,
-    const std::string& error_message, int error_code) {
+void DebugRouterCore::OnFailure(const MessageTransceiverPtr& transceiver,
+                                const std::string& error_message,
+                                int error_code) {
   LOGI("DebugRouterCore: onFailure. errorcode: " << error_code);
   if ((current_transceiver_ != nullptr &&
        transceiver != current_transceiver_) ||
@@ -447,6 +453,7 @@ void DebugRouterCore::OnFailure(
     Report("OnFailure", catagary, "", "");
   }
   connection_state_.store(DISCONNECTED, std::memory_order_relaxed);
+  current_processor_.reset();
   current_transceiver_ = nullptr;
   NotifyConnectStateByMessage(DISCONNECTED);
 
@@ -465,13 +472,14 @@ void DebugRouterCore::OnFailure(
   }
 }
 
-void DebugRouterCore::OnMessage(
-    const std::string& message,
-    const std::shared_ptr<MessageTransceiver>& transceiver) {
-  if (transceiver != current_transceiver_) {
+void DebugRouterCore::OnMessage(const std::string& message,
+                                const MessageTransceiverPtr& transceiver) {
+  // Keep the processor alive while Process() invokes application callbacks.
+  auto processor = current_processor_;
+  if (transceiver != current_transceiver_ || !processor) {
     return;
   }
-  processor_->Process(message);
+  processor->Process(message);
 
   std::vector<std::shared_ptr<DebugRouterStateListener>> listeners;
   {
@@ -485,8 +493,9 @@ void DebugRouterCore::OnMessage(
 }
 
 #ifdef TESTING
-void DebugRouterCore::ProcessMessageForTest(const std::string& message) {
-  processor_->Process(message);
+void DebugRouterCore::ProcessMessageForTest(const MessageTransceiverPtr& source,
+                                            const std::string& message) {
+  processor::Processor(source, message_handler_.get()).Process(message);
 }
 #endif
 
@@ -829,7 +838,9 @@ void DebugRouterCore::EnableSingleTarget(int32_t target_id) {
   // Push the list when connected, mirroring Pull()'s flush on removal.
   if (newly_enabled &&
       connection_state_.load(std::memory_order_relaxed) == CONNECTED) {
-    processor_->FlushTargetList();
+    if (auto processor = current_processor_) {
+      processor->FlushTargetList();
+    }
   }
 }
 

@@ -46,7 +46,7 @@ class WebSocketClient : public core::MessageTransceiver {
   void SetListener(WebSocketClientListener *listener) { listener_ = listener; }
 
   const std::string &GetServerUrl() const { return url_; }
-  const std::string &GetRoomId() const { return room_; }
+  std::string GetRoomId() const override { return room_; }
   State GetState() const { return state_.load(); }
 
  private:

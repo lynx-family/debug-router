@@ -14,18 +14,16 @@ namespace debugrouter {
 namespace core {
 
 class MessageTransceiver;
+using MessageTransceiverPtr = std::shared_ptr<MessageTransceiver>;
 
 class MessageTransceiverDelegate {
  public:
-  virtual void OnOpen(
-      const std::shared_ptr<MessageTransceiver> &transceiver) = 0;
-  virtual void OnClosed(
-      const std::shared_ptr<MessageTransceiver> &transceiver) = 0;
-  virtual void OnFailure(const std::shared_ptr<MessageTransceiver> &transceiver,
+  virtual void OnOpen(const MessageTransceiverPtr &transceiver) = 0;
+  virtual void OnClosed(const MessageTransceiverPtr &transceiver) = 0;
+  virtual void OnFailure(const MessageTransceiverPtr &transceiver,
                          const std::string &error_message, int error_code) = 0;
-  virtual void OnMessage(
-      const std::string &message,
-      const std::shared_ptr<MessageTransceiver> &transceiver) = 0;
+  virtual void OnMessage(const std::string &message,
+                         const MessageTransceiverPtr &transceiver) = 0;
 };
 
 class MessageTransceiver
@@ -37,6 +35,7 @@ class MessageTransceiver
   virtual bool Connect(const std::string &url) = 0;
   virtual void Disconnect() = 0;
   virtual void Send(const std::string &data) = 0;
+  virtual std::string GetRoomId() const { return {}; }
   virtual ConnectionType GetType() = 0;
   virtual void HandleReceivedMessage(const std::string &message);
   virtual void SetDelegate(MessageTransceiverDelegate *delegate);

@@ -23,8 +23,9 @@ namespace thread {
 class DebugRouterExecutor;
 }
 namespace processor {
+class MessageHandler;
 class Processor;
-}
+}  // namespace processor
 
 namespace core {
 
@@ -43,19 +44,17 @@ class DebugRouterCore : public MessageTransceiverDelegate {
   static DebugRouterCore &GetInstance();
   DebugRouterCore();
 
-  virtual void OnOpen(
-      const std::shared_ptr<MessageTransceiver> &transceiver) override;
-  virtual void OnClosed(
-      const std::shared_ptr<MessageTransceiver> &transceiver) override;
-  virtual void OnFailure(const std::shared_ptr<MessageTransceiver> &transceiver,
+  virtual void OnOpen(const MessageTransceiverPtr &transceiver) override;
+  virtual void OnClosed(const MessageTransceiverPtr &transceiver) override;
+  virtual void OnFailure(const MessageTransceiverPtr &transceiver,
                          const std::string &error_message,
                          int error_code) override;
-  virtual void OnMessage(
-      const std::string &message,
-      const std::shared_ptr<MessageTransceiver> &transceiver) override;
+  virtual void OnMessage(const std::string &message,
+                         const MessageTransceiverPtr &transceiver) override;
 
 #ifdef TESTING
-  void ProcessMessageForTest(const std::string &message);
+  void ProcessMessageForTest(const MessageTransceiverPtr &source,
+                             const std::string &message);
 #endif
 
   void Connect(const std::string &url, const std::string &room);
@@ -176,10 +175,12 @@ class DebugRouterCore : public MessageTransceiverDelegate {
   void UpdateServerState();
   std::atomic<ConnectionState> connection_state_;
   net::TransportManager transport_manager_;
-  std::shared_ptr<MessageTransceiver> current_transceiver_;
   int32_t max_target_id_;
   std::unique_ptr<report::DebugRouterNativeReport> report_;
-  std::unique_ptr<debugrouter::processor::Processor> processor_;
+  std::unique_ptr<debugrouter::processor::MessageHandler> message_handler_;
+  // intermediate state, need to be deleted after connection is refactored
+  MessageTransceiverPtr current_transceiver_;
+  std::shared_ptr<debugrouter::processor::Processor> current_processor_;
   std::vector<std::shared_ptr<core::DebugRouterStateListener> >
       state_listeners_;
   void NotifyConnectStateByMessage(ConnectionState state);
