@@ -4,13 +4,17 @@
 
 #include "debug_router/native/core/debug_router_core.h"
 
+#ifdef TESTING
+#include <future>
+#endif
+
 #include "debug_router/native/base/no_destructor.h"
 #include "debug_router/native/core/debug_router_message_handler.h"
+#include "debug_router/native/core/debug_router_session_handler.h"
 #include "debug_router/native/core/debug_router_state_listener.h"
 #include "debug_router/native/core/native_target.h"
 #include "debug_router/native/core/util.h"
 #include "debug_router/native/log/logging.h"
-#include "debug_router/native/net/websocket_client.h"
 #include "debug_router/native/processor/message_handler.h"
 #include "debug_router/native/processor/processor.h"
 #include "debug_router/native/socket/socket_server_type.h"
@@ -21,50 +25,49 @@ namespace debugrouter {
 
 namespace core {
 
+namespace {
+template <typename Handler>
+std::vector<std::shared_ptr<Handler>> SnapshotHandlers(
+    const std::unordered_map<int, std::shared_ptr<Handler>>& handlers) {
+  std::vector<std::shared_ptr<Handler>> snapshot;
+  snapshot.reserve(handlers.size());
+  for (const auto& entry : handlers) {
+    snapshot.push_back(entry.second);
+  }
+  return snapshot;
+}
+}  // namespace
+
 // Legacy handler callbacks do not yet receive the source connection.
 // intermediate state, need to be deleted after connection is refactored
 class MessageHandlerCore : public processor::MessageHandler {
  public:
   MessageHandlerCore() {}
 
-  static void DispatchGlobalMessage(const std::string& type,
-                                    const std::string& message) {
-    std::vector<std::shared_ptr<DebugRouterGlobalHandler>> handlers;
-    {
-      std::shared_lock lock(
-          DebugRouterCore::GetInstance().global_handler_mutex_);
-      const auto& global_handler_map =
-          DebugRouterCore::GetInstance().global_handler_map_;
-      handlers.reserve(global_handler_map.size());
-      for (auto it : global_handler_map) {
-        handlers.push_back(it.second);
-      }
-    }
-    for (const auto& handler : handlers) {
-      handler->OnMessage(message, type);
-    }
+  std::unordered_map<std::string, std::string> GetClientInfo() override {
+    auto& core = DebugRouterCore::GetInstance();
+    std::lock_guard lock(core.registry_mutex_);
+    return core.app_info_;
   }
 
-  std::unordered_map<std::string, std::string> GetClientInfo() override {
-    return DebugRouterCore::GetInstance().app_info_;
+  processor::CreateSessionResult CreateSession(
+      const MessageTransceiverPtr& source, int32_t target_id) override {
+    return DebugRouterCore::GetInstance().CreateSession(source, target_id);
   }
 
   std::unordered_map<int, std::string> GetTargetList() override {
-    std::unordered_map<int, std::string> target_list;
+    std::vector<std::pair<int32_t, std::shared_ptr<NativeTarget>>> targets;
     auto& core = DebugRouterCore::GetInstance();
-    const bool enable_all_targets =
-        core.enable_all_targets_.load(std::memory_order_relaxed);
-    std::unordered_set<int32_t> enabled_target_ids;
-    if (!enable_all_targets) {
-      std::shared_lock lock(core.enabled_targets_mutex_);
-      enabled_target_ids = core.enabled_target_ids_;
+    {
+      std::lock_guard lock(core.registry_mutex_);
+      targets.reserve(core.active_targets_.size());
+      for (const auto& target : core.active_targets_) {
+        targets.push_back(target);
+      }
     }
 
-    std::shared_lock lock(core.targets_mutex_);
-    for (const auto& target : core.targets_) {
-      if (!enable_all_targets && enabled_target_ids.count(target.first) == 0) {
-        continue;
-      }
+    std::unordered_map<int, std::string> target_list;
+    for (const auto& target : targets) {
       Json::Value target_info;
       target_info["type"] = target.second->GetType();
       target_info["url"] = target.second->GetUrl();
@@ -78,7 +81,7 @@ class MessageHandlerCore : public processor::MessageHandler {
     std::shared_ptr<DebugRouterMessageHandler> handler;
     {
       auto& core = DebugRouterCore::GetInstance();
-      std::shared_lock lock(core.message_handler_mutex_);
+      std::lock_guard lock(core.registry_mutex_);
       auto it = core.message_handlers_.find(method);
       if (it != core.message_handlers_.end()) {
         handler = it->second;
@@ -94,46 +97,31 @@ class MessageHandlerCore : public processor::MessageHandler {
 
   void OnMessage(const MessageTransceiverPtr&, const std::string& type,
                  int target_id, const std::string& message) override {
+    auto& core = DebugRouterCore::GetInstance();
     if (target_id < 0) {
-      DispatchGlobalMessage(type, message);
-      return;
-    }
-
-    // Defensive second-layer filtering: transport-level filtering should
-    // already drop inactive target-bound messages, but keep this guard here
-    // so raw/custom paths cannot accidentally fan out inactive target_id > 0
-    // payloads to handlers if they bypass the transport helper.
-    if (!DebugRouterCore::GetInstance().isEnableAllTargets() && target_id > 0 &&
-        !DebugRouterCore::GetInstance().isActiveTarget(target_id)) {
+      core.DispatchGlobalMessage(type, message);
       return;
     }
 
     {
       std::vector<std::shared_ptr<DebugRouterTargetHandler>> handlers;
       {
-        std::shared_lock lock(
-            DebugRouterCore::GetInstance().target_handler_mutex_);
-        const auto& target_handler_map =
-            DebugRouterCore::GetInstance().target_handler_map_;
-        handlers.reserve(target_handler_map.size());
-        for (auto it : target_handler_map) {
-          handlers.push_back(it.second);
+        std::lock_guard lock(core.registry_mutex_);
+        if (core.active_targets_.count(target_id) == 0) {
+          return;
         }
+        handlers = SnapshotHandlers(core.target_handler_map_);
       }
       for (const auto& handler : handlers) {
         handler->OnMessage(message, type, target_id);
       }
     }
 
-    // Never hold targets_mutex_ while invoking app callbacks.
-    // Otherwise Pull(target_id) may block on UI thread and trigger ANR if the
-    // callback is slow / re-enters DebugRouter.
     std::shared_ptr<core::NativeTarget> target;
     {
-      std::shared_lock lock(DebugRouterCore::GetInstance().targets_mutex_);
-      const auto& targets = DebugRouterCore::GetInstance().targets_;
-      auto it = targets.find(target_id);
-      if (it != targets.end()) {
+      std::lock_guard lock(core.registry_mutex_);
+      auto it = core.active_targets_.find(target_id);
+      if (it != core.active_targets_.end()) {
         target = it->second;
       }
     }
@@ -145,14 +133,9 @@ class MessageHandlerCore : public processor::MessageHandler {
   void OpenCard(const std::string& url) override {
     std::vector<std::shared_ptr<DebugRouterGlobalHandler>> handlers;
     {
-      std::shared_lock lock(
-          DebugRouterCore::GetInstance().global_handler_mutex_);
-      const auto& global_handler_map_ =
-          DebugRouterCore::GetInstance().global_handler_map_;
-      handlers.reserve(global_handler_map_.size());
-      for (auto it : global_handler_map_) {
-        handlers.push_back(it.second);
-      }
+      auto& core = DebugRouterCore::GetInstance();
+      std::lock_guard lock(core.registry_mutex_);
+      handlers = SnapshotHandlers(core.global_handler_map_);
     }
     for (const auto& handler : handlers) {
       handler->OpenCard(url);
@@ -173,133 +156,209 @@ DebugRouterCore& DebugRouterCore::GetInstance() {
 }
 
 DebugRouterCore::DebugRouterCore()
-    : connection_state_(DISCONNECTED),
-      max_target_id_(0),
-      report_(nullptr),
-      message_handler_(std::make_unique<MessageHandlerCore>()),
-      current_transceiver_(nullptr),
-      current_processor_(nullptr),
-      handler_count_(1) {
+    : message_handler_(std::make_unique<MessageHandlerCore>()) {
   transport_manager_.Init(
-      this,
-      [this](const std::string& event, const std::string& category) {
+      this, [this](const std::string& event, const std::string& category) {
         Report(event, category, "", "");
-      },
-      [this](bool connecting) {
-        // intermediate state, need to be deleted after connection is refactored
-        if (connecting && current_transceiver_) {
-          transport_manager_.Disconnect(current_transceiver_);
-        }
-        connection_state_.store(connecting ? CONNECTING : DISCONNECTED,
-                                std::memory_order_relaxed);
-        if (connecting) {
-          current_processor_.reset();
-          current_transceiver_ = nullptr;
-        }
       });
   thread::DebugRouterExecutor::GetInstance().Start();
 }
 
 void DebugRouterCore::SetReportDelegate(
     std::unique_ptr<report::DebugRouterNativeReport> report) {
-  report_ = std::move(report);
+  std::shared_ptr<report::DebugRouterNativeReport> replacement(
+      std::move(report));
+  std::lock_guard lock(registry_mutex_);
+  report_.swap(replacement);
 }
 
 void DebugRouterCore::Connect(const std::string& url, const std::string& room) {
-  transport_manager_.ConnectWebSocket(url, room);
-}
-
-ConnectionState DebugRouterCore::GetConnectionState() {
-  return connection_state_.load(std::memory_order_relaxed);
-}
-
-void DebugRouterCore::Disconnect() {
-  transport_manager_.DisconnectAll();
-  connection_state_.store(DISCONNECTED, std::memory_order_relaxed);
-  current_processor_.reset();
-  current_transceiver_ = nullptr;
+  PostConnect(url, room);
 }
 
 void DebugRouterCore::ConnectAsync(const std::string& url,
                                    const std::string& room) {
+  PostConnect(url, room, /*run_now=*/false);
+}
+
+void DebugRouterCore::PostConnect(const std::string& url,
+                                  const std::string& room, bool run_now) {
   thread::DebugRouterExecutor::GetInstance().Post(
-      [=]() { Connect(url, room); });
+      [this, url, room]() { transport_manager_.ConnectWebSocket(url, room); },
+      run_now);
+}
+
+bool DebugRouterCore::HasActiveConnection() const {
+  return active_connection_count_.load(std::memory_order_acquire) > 0;
+}
+
+std::vector<MessageTransceiverPtr> DebugRouterCore::GetUsbConnections() const {
+  std::vector<MessageTransceiverPtr> usb_connections;
+  for (const auto& entry : connections_) {
+    if (entry.first->GetType() == ConnectionType::kUsb) {
+      usb_connections.push_back(entry.first);
+    }
+  }
+  return usb_connections;
+}
+
+void DebugRouterCore::FlushTargetListToAllConnections() {
+  thread::DebugRouterExecutor::GetInstance().Post(
+      [this]() { FlushTargetListOnExecutor(); });
+}
+
+void DebugRouterCore::FlushTargetListOnExecutor() {
+  std::vector<std::shared_ptr<processor::Processor>> processors;
+  processors.reserve(connections_.size());
+  for (const auto& entry : connections_) {
+    if (entry.second) {
+      processors.push_back(entry.second);
+    }
+  }
+  for (const auto& processor : processors) {
+    processor->FlushTargetList();
+  }
+}
+
+ConnectionState DebugRouterCore::GetConnectionState() {
+  if (HasActiveConnection()) {
+    return CONNECTED;
+  }
+  if (transport_manager_.HasActiveWebSocketDial()) {
+    return CONNECTING;
+  }
+  return DISCONNECTED;
+}
+
+void DebugRouterCore::Disconnect() {
+  thread::DebugRouterExecutor::GetInstance().Post(
+      [this]() { DisconnectOnExecutor(); });
 }
 
 void DebugRouterCore::DisconnectAsync() {
-  thread::DebugRouterExecutor::GetInstance().Post([=]() { Disconnect(); });
+  thread::DebugRouterExecutor::GetInstance().Post(
+      [this]() { DisconnectOnExecutor(); }, /*run_now=*/false);
+}
+
+void DebugRouterCore::DisconnectOnExecutor() {
+  transport_manager_.DisconnectAll();
+  ClearConnections();
+}
+
+bool DebugRouterCore::AddConnection(const MessageTransceiverPtr& transceiver) {
+  if (connections_.count(transceiver) > 0) {
+    return false;
+  }
+  connections_[transceiver] = std::make_shared<processor::Processor>(
+      transceiver, message_handler_.get());
+  current_transceiver_ = transceiver;
+  active_connection_count_.store(connections_.size(),
+                                 std::memory_order_release);
+  if (connections_.size() == 1) {
+    NotifyConnectStateByMessage(CONNECTED);
+  }
+  return true;
+}
+
+bool DebugRouterCore::RemoveConnection(
+    const MessageTransceiverPtr& transceiver) {
+  if (connections_.erase(transceiver) == 0) {
+    return false;
+  }
+  if (current_transceiver_ == transceiver) {
+    current_transceiver_.reset();
+  }
+  active_connection_count_.store(connections_.size(),
+                                 std::memory_order_release);
+  if (connections_.empty()) {
+    NotifyConnectStateByMessage(DISCONNECTED);
+  }
+  return true;
+}
+
+void DebugRouterCore::ClearConnections() {
+  const bool became_disconnected = !connections_.empty();
+  connections_.clear();
+  current_transceiver_.reset();
+  active_connection_count_.store(connections_.size(),
+                                 std::memory_order_release);
+  if (became_disconnected) {
+    NotifyConnectStateByMessage(DISCONNECTED);
+  }
 }
 
 void DebugRouterCore::Send(const std::string& message) {
-  if (connection_state_.load(std::memory_order_relaxed) == CONNECTED) {
-    current_transceiver_->Send(message);
-  }
+  thread::DebugRouterExecutor::GetInstance().Post(
+      [this, message]() { SendOnExecutor(message); });
 }
 
 void DebugRouterCore::SendAsync(const std::string& message) {
-  if (connection_state_.load(std::memory_order_relaxed) != CONNECTED) {
-    return;
+  thread::DebugRouterExecutor::GetInstance().Post(
+      [this, message]() { SendOnExecutor(message); }, /*run_now=*/false);
+}
+
+void DebugRouterCore::SendOnExecutor(const std::string& message) {
+  const auto connection = current_transceiver_;
+  if (connection) {
+    connection->Send(message);
   }
-  thread::DebugRouterExecutor::GetInstance().Post([=]() { Send(message); });
 }
 
 void DebugRouterCore::SendData(const std::string& data, const std::string& type,
                                int32_t target_id, int32_t mark,
                                bool is_object) {
-  if (connection_state_.load(std::memory_order_relaxed) == CONNECTED) {
-    if (!enable_all_targets_.load(std::memory_order_relaxed) && target_id > 0 &&
-        !isActiveTarget(target_id)) {
-      return;
-    }
-    auto connection = current_transceiver_;
-    auto processor = current_processor_;
-    if (!connection || !processor) {
-      return;
-    }
-    std::string message = processor->WrapCustomizedMessage(
-        type, target_id, data, mark, is_object);
-    connection->Send(message);
-  }
+  thread::DebugRouterExecutor::GetInstance().Post(
+      [=]() { SendDataOnExecutor(data, type, target_id, mark, is_object); });
 }
 
 void DebugRouterCore::SendDataAsync(const std::string& data,
                                     const std::string& type, int32_t target_id,
                                     int32_t mark, bool is_object) {
-  if (connection_state_.load(std::memory_order_relaxed) != CONNECTED) {
-    return;
-  }
   thread::DebugRouterExecutor::GetInstance().Post(
-      [=]() { SendData(data, type, target_id, mark, is_object); });
+      [=]() { SendDataOnExecutor(data, type, target_id, mark, is_object); },
+      /*run_now=*/false);
+}
+
+void DebugRouterCore::SendDataOnExecutor(const std::string& data,
+                                         const std::string& type,
+                                         int32_t target_id, int32_t mark,
+                                         bool is_object) {
+  if (target_id > 0) {
+    std::lock_guard lock(registry_mutex_);
+    if (active_targets_.count(target_id) == 0) {
+      return;
+    }
+  }
+  const auto connection = current_transceiver_;
+  auto it = connections_.find(connection);
+  if (it != connections_.end()) {
+    connection->Send(it->second->WrapCustomizedMessage(type, target_id, data,
+                                                       mark, is_object));
+  }
 }
 
 int32_t DebugRouterCore::Plug(
     const std::shared_ptr<core::NativeTarget>& target) {
-  {
-    std::unique_lock lock(targets_mutex_);
-    max_target_id_++;
-    targets_[max_target_id_] = target;
+  std::unique_lock lock(registry_mutex_);
+  const int32_t target_id = ++max_target_id_;
+  const bool is_active = enable_all_targets_.load(std::memory_order_relaxed);
+  if (is_active) {
+    active_targets_[target_id] = target;
+  } else {
+    inactive_targets_[target_id] = target;
   }
-  LOGI("plug target: " << max_target_id_);
-  if (connection_state_.load(std::memory_order_relaxed) == CONNECTED) {
-    if (auto processor = current_processor_) {
-      processor->FlushTargetList();
-    }
+  const auto handlers = SnapshotHandlers(target_handler_map_);
+  lock.unlock();
+
+  LOGI("plug target: " << target_id);
+  if (is_active) {
+    FlushTargetListToAllConnections();
   }
   NotifyConnectStateByMessage(GetConnectionState());
-  {
-    std::vector<std::shared_ptr<DebugRouterTargetHandler>> handlers;
-    {
-      std::shared_lock lock(target_handler_mutex_);
-      handlers.reserve(target_handler_map_.size());
-      for (auto it : target_handler_map_) {
-        handlers.push_back(it.second);
-      }
-    }
-    for (const auto& handler : handlers) {
-      handler->OnTargetCreate(max_target_id_, target->GetUrl());
-    }
+  for (const auto& handler : handlers) {
+    handler->OnTargetCreate(target_id, target->GetUrl());
   }
-  return max_target_id_;
+  return target_id;
 }
 
 int32_t DebugRouterCore::GetUSBPort() {
@@ -314,13 +373,16 @@ bool DebugRouterCore::SetUSBStartPort(int32_t start_port) {
     return false;
   }
   LOGI("SetUSBStartPort: " << start_port);
-#if ENABLE_MESSAGE_IMPL
+  if (!transport_manager_.HasTcpServer()) {
+    LOGW("SetUSBStartPort ignored because usb server is unavailable.");
+    return false;
+  }
   if (server_running_.load(std::memory_order_relaxed)) {
     thread::DebugRouterExecutor::GetInstance().Post([this, start_port]() {
       const bool should_run = ShouldServerRun();
-      if (current_transceiver_ != nullptr &&
-          current_transceiver_->GetType() == ConnectionType::kUsb) {
-        current_transceiver_->Disconnect();
+      for (const auto& usb : GetUsbConnections()) {
+        OnClosed(usb);
+        usb->Disconnect();
       }
       transport_manager_.RestartTcpServerWithStartPort(start_port, should_run);
     });
@@ -328,71 +390,89 @@ bool DebugRouterCore::SetUSBStartPort(int32_t start_port) {
     transport_manager_.SetTcpStartPort(start_port);
   }
   return true;
-#else
-  LOGW("SetUSBStartPort ignored because usb server is unavailable.");
-  return false;
-#endif
 }
 #endif
 
-void DebugRouterCore::Pull(int32_t target_id_) {
-  LOGI("pull target: " << target_id_);
-  if (!enable_all_targets_.load(std::memory_order_relaxed)) {
-    std::unique_lock lock(enabled_targets_mutex_);
-    enabled_target_ids_.erase(target_id_);
-  }
-  // Server availability no longer depends on enabled target IDs. Pull() only
-  // updates the filter set used by isActiveTarget().
+void DebugRouterCore::Pull(int32_t target_id) {
+  LOGI("pull target: " << target_id);
+  std::vector<std::shared_ptr<DebugRouterTargetHandler>> handlers;
+  decltype(active_targets_)::node_type removed;
   {
-    std::unique_lock lock(targets_mutex_);
-    targets_.erase(target_id_);
-  }
-  if (connection_state_.load(std::memory_order_relaxed) == CONNECTED) {
-    if (auto processor = current_processor_) {
-      processor->FlushTargetList();
+    std::lock_guard lock(registry_mutex_);
+    handlers = SnapshotHandlers(target_handler_map_);
+    removed = active_targets_.extract(target_id);
+    if (!removed) {
+      removed = inactive_targets_.extract(target_id);
     }
   }
+
+  FlushTargetListToAllConnections();
+  for (const auto& handler : handlers) {
+    handler->OnTargetDestroy(target_id);
+  }
+}
+
+void DebugRouterCore::SetSessionHandler(
+    const std::shared_ptr<DebugRouterSessionHandler>& handler) {
+  auto replacement = handler;
+  std::lock_guard lock(registry_mutex_);
+  session_handler_.swap(replacement);
+}
+
+processor::CreateSessionResult DebugRouterCore::CreateSession(
+    const MessageTransceiverPtr& source, int32_t target_id) {
+  std::shared_ptr<DebugRouterSessionHandler> handler;
   {
-    std::vector<std::shared_ptr<DebugRouterTargetHandler>> handlers;
-    {
-      std::shared_lock lock(target_handler_mutex_);
-      handlers.reserve(target_handler_map_.size());
-      for (auto it : target_handler_map_) {
-        handlers.push_back(it.second);
+    std::lock_guard lock(registry_mutex_);
+    if (active_targets_.count(target_id) == 0) {
+      if (inactive_targets_.count(target_id) == 0) {
+        return {-1, -1, "target not found"};
       }
+      return {-1, -1, "target not active"};
     }
-    for (const auto& handler : handlers) {
-      handler->OnTargetDestroy(target_id_);
-    }
+    handler = session_handler_;
   }
+  if (!handler) {
+    return {-1, -1, "session handler not registered"};
+  }
+  const int32_t session_id = next_session_id_++;
+  if (!handler->OnCreateSession(target_id, session_id)) {
+    return {-1, -1, "create session rejected"};
+  }
+  bool valid = connections_.count(source) > 0;
+  if (valid) {
+    std::lock_guard lock(registry_mutex_);
+    valid = active_targets_.count(target_id) > 0;
+  }
+  if (valid) {
+    sessions_[session_id] = {source, target_id, false};
+    return {session_id, std::nullopt, std::nullopt};
+  }
+  handler->OnDestroySession(session_id);
+  return {-1, -1, "connection or target closed"};
 }
 
 void DebugRouterCore::Report(const std::string& eventName,
                              const std::string& category,
                              const std::string& metric,
                              const std::string& extra) {
-  if (report_ != nullptr) {
-    report_->report(eventName, category, metric, extra);
+  std::shared_ptr<report::DebugRouterNativeReport> report;
+  {
+    std::lock_guard lock(registry_mutex_);
+    report = report_;
+  }
+  if (report) {
+    report->report(eventName, category, metric, extra);
   }
 }
 
 void DebugRouterCore::OnOpen(const MessageTransceiverPtr& transceiver) {
-  if (connection_state_.load(std::memory_order_relaxed) == CONNECTED) {
-    if (current_transceiver_ == transceiver) {
-      return;
-    } else if (current_transceiver_ != nullptr) {
-      transport_manager_.Disconnect(current_transceiver_);
-    }
+  if (!AddConnection(transceiver)) {
+    return;
   }
   LOGI("DebugRouterCore: onOpen.");
-  current_transceiver_ = transceiver;
-  current_processor_ = std::make_shared<processor::Processor>(
-      transceiver, message_handler_.get());
-  connection_state_.store(CONNECTED, std::memory_order_relaxed);
-  ConnectionType connect_type = current_transceiver_->GetType();
-  NotifyConnectStateByMessage(CONNECTED);
+  const ConnectionType connect_type = transceiver->GetType();
   if (connect_type == ConnectionType::kUsb) {
-    transport_manager_.CancelLatestWebSocketDial(/*clear_latest=*/true);
     Json::Value catagaryJson;
     catagaryJson["connect_type"] = "usb";
     std::string catagary = catagaryJson.toStyledString();
@@ -401,7 +481,7 @@ void DebugRouterCore::OnOpen(const MessageTransceiverPtr& transceiver) {
 
   std::vector<std::shared_ptr<DebugRouterStateListener>> listeners;
   {
-    std::shared_lock lock(state_listeners_mutex_);
+    std::lock_guard lock(registry_mutex_);
     listeners = state_listeners_;
   }
 
@@ -411,20 +491,15 @@ void DebugRouterCore::OnOpen(const MessageTransceiverPtr& transceiver) {
 }
 
 void DebugRouterCore::OnClosed(const MessageTransceiverPtr& transceiver) {
-  LOGI("DebugRouterCore: onClosed.");
-  if (transceiver != current_transceiver_ ||
-      connection_state_.load(std::memory_order_relaxed) == DISCONNECTED) {
+  if (!RemoveConnection(transceiver)) {
     return;
   }
-  connection_state_.store(DISCONNECTED, std::memory_order_relaxed);
-  current_processor_.reset();
-  current_transceiver_ = nullptr;
-  NotifyConnectStateByMessage(DISCONNECTED);
+  LOGI("DebugRouterCore: onClosed.");
   if (transceiver->GetType() == ConnectionType::kUsb ||
       transport_manager_.ShouldNotifyWebSocketTermination(transceiver)) {
     std::vector<std::shared_ptr<DebugRouterStateListener>> listeners;
     {
-      std::shared_lock lock(state_listeners_mutex_);
+      std::lock_guard lock(registry_mutex_);
       listeners = state_listeners_;
     }
 
@@ -437,14 +512,13 @@ void DebugRouterCore::OnClosed(const MessageTransceiverPtr& transceiver) {
 void DebugRouterCore::OnFailure(const MessageTransceiverPtr& transceiver,
                                 const std::string& error_message,
                                 int error_code) {
+  const bool removed = RemoveConnection(transceiver);
   LOGI("DebugRouterCore: onFailure. errorcode: " << error_code);
-  if ((current_transceiver_ != nullptr &&
-       transceiver != current_transceiver_) ||
-      connection_state_.load(std::memory_order_relaxed) == DISCONNECTED) {
-    return;
-  }
-
-  if (transceiver->GetType() == ConnectionType::kUsb) {
+  const ConnectionType connect_type = transceiver->GetType();
+  if (connect_type == ConnectionType::kUsb) {
+    if (!removed) {
+      return;
+    }
     Json::Value catagaryJson;
     catagaryJson["connect_type"] = "usb";
     catagaryJson["error_code"] = error_code;
@@ -452,16 +526,11 @@ void DebugRouterCore::OnFailure(const MessageTransceiverPtr& transceiver,
     std::string catagary = catagaryJson.toStyledString();
     Report("OnFailure", catagary, "", "");
   }
-  connection_state_.store(DISCONNECTED, std::memory_order_relaxed);
-  current_processor_.reset();
-  current_transceiver_ = nullptr;
-  NotifyConnectStateByMessage(DISCONNECTED);
-
-  if (transceiver->GetType() == ConnectionType::kUsb ||
+  if (connect_type == ConnectionType::kUsb ||
       transport_manager_.ShouldNotifyWebSocketTermination(transceiver)) {
     std::vector<std::shared_ptr<DebugRouterStateListener>> listeners;
     {
-      std::shared_lock lock(state_listeners_mutex_);
+      std::lock_guard lock(registry_mutex_);
       listeners = state_listeners_;
     }
 
@@ -475,15 +544,16 @@ void DebugRouterCore::OnFailure(const MessageTransceiverPtr& transceiver,
 void DebugRouterCore::OnMessage(const std::string& message,
                                 const MessageTransceiverPtr& transceiver) {
   // Keep the processor alive while Process() invokes application callbacks.
-  auto processor = current_processor_;
-  if (transceiver != current_transceiver_ || !processor) {
+  auto it = connections_.find(transceiver);
+  if (it == connections_.end()) {
     return;
   }
+  const auto processor = it->second;
   processor->Process(message);
 
   std::vector<std::shared_ptr<DebugRouterStateListener>> listeners;
   {
-    std::shared_lock lock(state_listeners_mutex_);
+    std::lock_guard lock(registry_mutex_);
     listeners = state_listeners_;
   }
 
@@ -493,6 +563,14 @@ void DebugRouterCore::OnMessage(const std::string& message,
 }
 
 #ifdef TESTING
+size_t DebugRouterCore::SessionCountForTest() const {
+  std::promise<size_t> count;
+  auto result = count.get_future();
+  thread::DebugRouterExecutor::GetInstance().Post(
+      [this, &count]() { count.set_value(sessions_.size()); });
+  return result.get();
+}
+
 void DebugRouterCore::ProcessMessageForTest(const MessageTransceiverPtr& source,
                                             const std::string& message) {
   processor::Processor(source, message_handler_.get()).Process(message);
@@ -511,13 +589,13 @@ int DebugRouterCore::AddGlobalHandler(
   if (!handler) {
     return -1;
   }
-  std::unique_lock lock(global_handler_mutex_);
+  std::lock_guard lock(registry_mutex_);
   for (const auto& key : global_handler_map_) {
     if (key.second.get() == handler.get()) {
       return key.first;
     }
   }
-  int handler_id = handler_count_.fetch_add(1, std::memory_order_relaxed);
+  int handler_id = handler_count_++;
   global_handler_map_[handler_id] = handler;
   return handler_id;
 }
@@ -525,7 +603,7 @@ int DebugRouterCore::AddGlobalHandler(
 bool DebugRouterCore::RemoveGlobalHandler(int handler_id) {
   std::shared_ptr<DebugRouterGlobalHandler> removed_handler;
   {
-    std::unique_lock lock(global_handler_mutex_);
+    std::lock_guard lock(registry_mutex_);
     auto it = global_handler_map_.find(handler_id);
     if (it == global_handler_map_.end()) {
       return false;
@@ -549,23 +627,24 @@ void DebugRouterCore::AddMessageHandler(
   std::string handler_name = handler->GetName();
   std::shared_ptr<DebugRouterMessageHandler> replaced_handler;
   {
-    std::unique_lock lock(message_handler_mutex_);
+    std::lock_guard lock(registry_mutex_);
     auto it = message_handlers_.find(handler_name);
     if (it != message_handlers_.end()) {
-      LOGW("DebugRouterCore: " << handler_name
-                               << " handler has been override.");
       replaced_handler = std::move(it->second);
       it->second = handler;
     } else {
       message_handlers_.emplace(handler_name, handler);
     }
   }
+  if (replaced_handler) {
+    LOGW("DebugRouterCore: " << handler_name << " handler has been override.");
+  }
 }
 
 bool DebugRouterCore::RemoveMessageHandler(const std::string& handler_name) {
   std::shared_ptr<DebugRouterMessageHandler> removed_handler;
   {
-    std::unique_lock lock(message_handler_mutex_);
+    std::lock_guard lock(registry_mutex_);
     auto it = message_handlers_.find(handler_name);
     if (it == message_handlers_.end()) {
       return false;
@@ -586,13 +665,13 @@ int DebugRouterCore::AddTargetHandler(
   if (!handler) {
     return -1;
   }
-  std::unique_lock lock(target_handler_mutex_);
+  std::lock_guard lock(registry_mutex_);
   for (const auto& key : target_handler_map_) {
     if (key.second.get() == handler.get()) {
       return key.first;
     }
   }
-  int handler_id = handler_count_.fetch_add(1, std::memory_order_relaxed);
+  int handler_id = handler_count_++;
   target_handler_map_[handler_id] = handler;
   return handler_id;
 }
@@ -600,7 +679,7 @@ int DebugRouterCore::AddTargetHandler(
 bool DebugRouterCore::RemoveTargetHandler(int handler_id) {
   std::shared_ptr<DebugRouterTargetHandler> removed_handler;
   {
-    std::unique_lock lock(target_handler_mutex_);
+    std::lock_guard lock(registry_mutex_);
     auto it = target_handler_map_.find(handler_id);
     if (it == target_handler_map_.end()) {
       return false;
@@ -616,13 +695,11 @@ bool DebugRouterCore::IsValidSchema(const std::string& schema) {
 }
 
 std::string DebugRouterCore::GetRoomId() {
-  auto client = transport_manager_.GetLatestWebSocketClient();
-  return client ? client->GetRoomId() : "";
+  return transport_manager_.GetLatestWebSocketRoomId();
 }
 
 std::string DebugRouterCore::GetServerUrl() {
-  auto client = transport_manager_.GetLatestWebSocketClient();
-  return client ? client->GetServerUrl() : "";
+  return transport_manager_.GetLatestWebSocketServerUrl();
 }
 
 bool DebugRouterCore::HandleSchema(const std::string& encode_schema) {
@@ -708,16 +785,15 @@ void DebugRouterCore::AddStateListener(
   if (listener == nullptr) {
     return;
   }
-  std::unique_lock lock(state_listeners_mutex_);
+  std::lock_guard lock(registry_mutex_);
   state_listeners_.push_back(listener);
 }
 
-bool DebugRouterCore::IsConnected() {
-  return connection_state_.load(std::memory_order_relaxed) == CONNECTED;
-}
+bool DebugRouterCore::IsConnected() { return HasActiveConnection(); }
 
 void DebugRouterCore::SetAppInfo(
     const std::unordered_map<std::string, std::string>& app_info) {
+  std::lock_guard lock(registry_mutex_);
   for (auto it = app_info.begin(); it != app_info.end(); ++it) {
     app_info_[it->first] = it->second;
   }
@@ -725,10 +801,12 @@ void DebugRouterCore::SetAppInfo(
 
 void DebugRouterCore::SetAppInfo(const std::string& key,
                                  const std::string& value) {
+  std::lock_guard lock(registry_mutex_);
   app_info_[key] = value;
 }
 
 std::string DebugRouterCore::GetAppInfoByKey(const std::string& key) {
+  std::lock_guard lock(registry_mutex_);
   auto it = app_info_.find(key);
   if (it != app_info_.end()) {
     return it->second;
@@ -741,7 +819,19 @@ void DebugRouterCore::NotifyConnectStateByMessage(ConnectionState state) {
   if (state_msg.empty()) {
     return;
   }
-  MessageHandlerCore::DispatchGlobalMessage("DebugRouter", state_msg);
+  DispatchGlobalMessage("DebugRouter", state_msg);
+}
+
+void DebugRouterCore::DispatchGlobalMessage(const std::string& type,
+                                            const std::string& message) {
+  std::vector<std::shared_ptr<DebugRouterGlobalHandler>> handlers;
+  {
+    std::lock_guard lock(registry_mutex_);
+    handlers = SnapshotHandlers(global_handler_map_);
+  }
+  for (const auto& handler : handlers) {
+    handler->OnMessage(message, type);
+  }
 }
 
 std::string DebugRouterCore::GetConnectionStateMsg(ConnectionState state) {
@@ -756,12 +846,11 @@ std::string DebugRouterCore::GetConnectionStateMsg(ConnectionState state) {
   }
 }
 
-bool DebugRouterCore::ShouldServerRun() {
+bool DebugRouterCore::ShouldServerRun() const {
   return enable_all_targets_.load(std::memory_order_relaxed) ||
          debug_channel_enabled_.load(std::memory_order_relaxed);
 }
 
-// intermediate state, need to be deleted after connection is refactored
 void DebugRouterCore::UpdateServerState() {
   server_state_update_dirty_.store(true, std::memory_order_relaxed);
   if (server_state_update_scheduled_.exchange(true,
@@ -776,16 +865,16 @@ void DebugRouterCore::UpdateServerState() {
           const bool was_running =
               server_running_.exchange(should_run, std::memory_order_relaxed);
           if (was_running != should_run) {
-            if (!should_run && current_transceiver_ != nullptr &&
-                current_transceiver_->GetType() == ConnectionType::kUsb) {
+            if (!should_run) {
               // DisableDebugChannel only gates the local USB debug server.
-              // Force the current USB transport through the core OnClosed()
-              // path so protocol listeners and native state_listeners_ stay in
-              // sync. Active websocket connections are not owned by
-              // StopServer() and are intentionally left untouched here.
-              auto current_transceiver = current_transceiver_;
-              OnClosed(current_transceiver);
-              current_transceiver->Disconnect();
+              // Force every USB transport through the core OnClosed() path so
+              // protocol listeners and native state_listeners_ stay in sync.
+              // Active websocket connections are not owned by StopServer() and
+              // are intentionally left untouched here.
+              for (const auto& usb : GetUsbConnections()) {
+                OnClosed(usb);
+                usb->Disconnect();
+              }
             }
             if (should_run) {
               transport_manager_.StartTcpServer();
@@ -811,10 +900,21 @@ void DebugRouterCore::UpdateServerState() {
 }
 
 void DebugRouterCore::EnableAllTargets() {
-  if (enable_all_targets_.exchange(true, std::memory_order_relaxed)) {
-    return;
+  {
+    std::lock_guard lock(registry_mutex_);
+    if (enable_all_targets_.load(std::memory_order_relaxed)) {
+      return;
+    }
+    enable_all_targets_.store(true, std::memory_order_relaxed);
+    for (auto it = inactive_targets_.begin(); it != inactive_targets_.end();) {
+      auto current = it++;
+      if (active_targets_.count(current->first) == 0) {
+        active_targets_.insert(inactive_targets_.extract(current));
+      }
+    }
   }
   LOGI("enableAllTargets");
+  // Preserve prior behavior: intentionally do not flush the target list here.
   UpdateServerState();
 }
 
@@ -830,34 +930,21 @@ void DebugRouterCore::EnableSingleTarget(int32_t target_id) {
   LOGI("enableSingleTarget: " << target_id);
   bool newly_enabled = false;
   {
-    std::unique_lock lock(enabled_targets_mutex_);
-    newly_enabled = enabled_target_ids_.insert(target_id).second;
+    std::lock_guard lock(registry_mutex_);
+    if (!enable_all_targets_.load(std::memory_order_relaxed)) {
+      auto node = inactive_targets_.extract(target_id);
+      if (node) {
+        active_targets_.insert(std::move(node));
+        newly_enabled = true;
+      }
+    }
   }
   // Visibility only flips here in single-target mode: Plug()'s flush runs
   // before enable and GetTargetList() filters out not-yet-enabled ids.
   // Push the list when connected, mirroring Pull()'s flush on removal.
-  if (newly_enabled &&
-      connection_state_.load(std::memory_order_relaxed) == CONNECTED) {
-    if (auto processor = current_processor_) {
-      processor->FlushTargetList();
-    }
+  if (newly_enabled) {
+    FlushTargetListToAllConnections();
   }
-}
-
-bool DebugRouterCore::isActiveTarget(int32_t target_id) {
-  if (enable_all_targets_.load(std::memory_order_relaxed)) {
-    return true;
-  }
-  bool is_active = false;
-  {
-    std::shared_lock lock(enabled_targets_mutex_);
-    is_active = enabled_target_ids_.count(target_id) > 0;
-  }
-  return is_active;
-}
-
-bool DebugRouterCore::isEnableAllTargets() {
-  return enable_all_targets_.load(std::memory_order_relaxed);
 }
 
 void DebugRouterCore::EnableDebugChannel() {
@@ -873,11 +960,6 @@ void DebugRouterCore::DisableDebugChannel() {
     return;
   }
   LOGI("DisableDebugChannel");
-  if (!enable_all_targets_.load(std::memory_order_relaxed) &&
-      current_transceiver_ != nullptr &&
-      current_transceiver_->GetType() == ConnectionType::kUsb) {
-    connection_state_.store(DISCONNECTED, std::memory_order_relaxed);
-  }
   UpdateServerState();
 }
 

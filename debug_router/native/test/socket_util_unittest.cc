@@ -5,12 +5,14 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <set>
 #include <string>
 #include <thread>
 
 #include "debug_router/native/base/socket_guard.h"
 #include "debug_router/native/core/debug_router_core.h"
+#include "debug_router/native/core/native_target.h"
 #include "debug_router/native/core/util.h"
 #include "debug_router/native/socket/socket_server_type.h"
 #include "gtest/gtest.h"
@@ -25,6 +27,13 @@
 #endif
 
 namespace {
+
+class StubNativeTarget final : public debugrouter::core::NativeTarget {
+ public:
+  StubNativeTarget() : NativeTarget("LynxView", "stub") {}
+  void OnMessage(const std::string& message, const std::string& type) override {
+  }
+};
 
 #ifndef _WIN32
 std::set<int32_t> ScanOccupiedDebugRouterPorts() {
@@ -263,9 +272,9 @@ TEST(SocketUtilTestSuite,
 
   auto& core = debugrouter::core::DebugRouterCore::GetInstance();
   core.DisableDebugChannel();
-  core.EnableSingleTarget(123);
+  const int32_t target_id = core.Plug(std::make_shared<StubNativeTarget>());
+  core.EnableSingleTarget(target_id);
 
-  EXPECT_TRUE(core.isActiveTarget(123));
   EXPECT_TRUE(WaitUntil([&ports_before]() {
     return ScanOccupiedDebugRouterPorts() == ports_before;
   }));
@@ -283,6 +292,7 @@ TEST(SocketUtilTestSuite,
   EXPECT_TRUE(WaitUntil([&ports_before]() {
     return ScanOccupiedDebugRouterPorts() == ports_before;
   }));
+  core.Pull(target_id);
 }
 
 TEST(SocketUtilTestSuite,
@@ -290,7 +300,8 @@ TEST(SocketUtilTestSuite,
   auto& core = debugrouter::core::DebugRouterCore::GetInstance();
   core.DisableDebugChannel();
 
-  core.EnableSingleTarget(123);
+  const int32_t target_id = core.Plug(std::make_shared<StubNativeTarget>());
+  core.EnableSingleTarget(target_id);
   core.EnableDebugChannel();
   int client_socket = -1;
   ASSERT_TRUE(WaitUntil([&]() {
@@ -310,11 +321,11 @@ TEST(SocketUtilTestSuite,
   }));
 
   core.DisableDebugChannel();
-  EXPECT_EQ(core.GetConnectionState(), debugrouter::core::DISCONNECTED);
   EXPECT_TRUE(WaitUntil([&]() {
     return core.GetConnectionState() == debugrouter::core::DISCONNECTED;
   }));
 
   close(client_socket);
+  core.Pull(target_id);
 }
 #endif

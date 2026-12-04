@@ -5,12 +5,14 @@
 #ifndef DEBUGROUTER_NATIVE_CORE_DEBUG_ROUTER_CORE_H_
 #define DEBUGROUTER_NATIVE_CORE_DEBUG_ROUTER_CORE_H_
 
-#include <shared_mutex>
-#include <unordered_set>
+#include <atomic>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "debug_router/native/core/debug_router_global_handler.h"
 #include "debug_router/native/core/debug_router_message_handler.h"
+#include "debug_router/native/core/debug_router_session_handler.h"
 #include "debug_router/native/core/debug_router_state_listener.h"
 #include "debug_router/native/core/debug_router_target_handler.h"
 #include "debug_router/native/core/message_transceiver.h"
@@ -23,6 +25,7 @@ namespace thread {
 class DebugRouterExecutor;
 }
 namespace processor {
+struct CreateSessionResult;
 class MessageHandler;
 class Processor;
 }  // namespace processor
@@ -44,6 +47,7 @@ class DebugRouterCore : public MessageTransceiverDelegate {
   static DebugRouterCore &GetInstance();
   DebugRouterCore();
 
+  // Transport callbacks run on DebugRouterExecutor.
   virtual void OnOpen(const MessageTransceiverPtr &transceiver) override;
   virtual void OnClosed(const MessageTransceiverPtr &transceiver) override;
   virtual void OnFailure(const MessageTransceiverPtr &transceiver,
@@ -55,6 +59,7 @@ class DebugRouterCore : public MessageTransceiverDelegate {
 #ifdef TESTING
   void ProcessMessageForTest(const MessageTransceiverPtr &source,
                              const std::string &message);
+  size_t SessionCountForTest() const;
 #endif
 
   void Connect(const std::string &url, const std::string &room);
@@ -90,9 +95,14 @@ class DebugRouterCore : public MessageTransceiverDelegate {
 
   void Pull(int32_t target_id);
 
+  void SetSessionHandler(
+      const std::shared_ptr<DebugRouterSessionHandler> &handler);
+
   std::string GetRoomId();
   std::string GetServerUrl();
 
+  // Deprecated: aggregate state across active connections; prefer
+  // per-connection / session state.
   ConnectionState GetConnectionState();
 
   void Report(const std::string &eventName, const std::string &category,
@@ -117,6 +127,8 @@ class DebugRouterCore : public MessageTransceiverDelegate {
 
   bool HandleSchema(const std::string &schema);
 
+  // Deprecated: returns whether any connection is active; prefer per-connection
+  // / session state.
   bool IsConnected();
 
   void SetAppInfo(const std::unordered_map<std::string, std::string> &app_info);
@@ -128,12 +140,14 @@ class DebugRouterCore : public MessageTransceiverDelegate {
   void SetReportDelegate(
       std::unique_ptr<report::DebugRouterNativeReport> report);
 
+  // Deprecated: global state listener aggregates events across connections;
+  // prefer per-connection / session state.
   void AddStateListener(
       const std::shared_ptr<core::DebugRouterStateListener> &listener);
 
   // these two methods are conflictive, only one of them can be enabled
   void EnableAllTargets();
-  // Records the target IDs allowed by isActiveTarget(). This does not
+  // Activates a single plugged target by target_id. This does not
   // affect whether the local server stays available. target_id must be > 0.
   void EnableSingleTarget(int32_t target_id);
   // Debug channel only controls whether the server should stay available.
@@ -141,9 +155,6 @@ class DebugRouterCore : public MessageTransceiverDelegate {
   void EnableDebugChannel();
   void DisableDebugChannel();
   bool IsDebugChannelEnabled();
-
-  bool isActiveTarget(int32_t target_id);
-  bool isEnableAllTargets();
 
   DebugRouterCore(const DebugRouterCore &) = delete;
   DebugRouterCore &operator=(const DebugRouterCore &) = delete;
@@ -153,13 +164,12 @@ class DebugRouterCore : public MessageTransceiverDelegate {
   virtual ~DebugRouterCore();
 
  protected:
-  std::shared_mutex targets_mutex_;
-  std::shared_mutex state_listeners_mutex_;
-  std::shared_mutex global_handler_mutex_;
-  std::shared_mutex target_handler_mutex_;
-  std::shared_mutex message_handler_mutex_;
-  friend class MessageHandlerCore;
-  std::unordered_map<int32_t, std::shared_ptr<core::NativeTarget> > targets_;
+  // Keep registry operations short. Release before callbacks or destruction.
+  mutable std::mutex registry_mutex_;
+  std::unordered_map<int32_t, std::shared_ptr<core::NativeTarget> >
+      active_targets_;
+  std::unordered_map<int32_t, std::shared_ptr<core::NativeTarget> >
+      inactive_targets_;
   std::unordered_map<std::string, std::shared_ptr<DebugRouterMessageHandler> >
       message_handlers_;
   std::unordered_map<std::string, std::string> app_info_;
@@ -171,21 +181,51 @@ class DebugRouterCore : public MessageTransceiverDelegate {
       target_handler_map_;
 
  private:
-  bool ShouldServerRun();
+  processor::CreateSessionResult CreateSession(
+      const MessageTransceiverPtr &source, int32_t target_id);
+  void DispatchGlobalMessage(const std::string &type,
+                             const std::string &message);
+  bool AddConnection(const MessageTransceiverPtr &transceiver);
+  bool RemoveConnection(const MessageTransceiverPtr &transceiver);
+  void ClearConnections();
+  void PostConnect(const std::string &url, const std::string &room,
+                   bool run_now = true);
+  void DisconnectOnExecutor();
+  void SendOnExecutor(const std::string &message);
+  void SendDataOnExecutor(const std::string &data, const std::string &type,
+                          int32_t target_id, int32_t mark, bool is_object);
+  bool ShouldServerRun() const;
   void UpdateServerState();
-  std::atomic<ConnectionState> connection_state_;
+  bool HasActiveConnection() const;
+  std::vector<MessageTransceiverPtr> GetUsbConnections() const;
+  void FlushTargetListToAllConnections();
+  void FlushTargetListOnExecutor();
   net::TransportManager transport_manager_;
-  int32_t max_target_id_;
-  std::unique_ptr<report::DebugRouterNativeReport> report_;
+  int32_t max_target_id_{0};
+  int handler_count_{1};
+  std::shared_ptr<report::DebugRouterNativeReport> report_;
+  std::shared_ptr<DebugRouterSessionHandler> session_handler_;
+  std::vector<std::shared_ptr<core::DebugRouterStateListener> >
+      state_listeners_;
+  std::atomic<size_t> active_connection_count_{0};
+
+  // Connection, Processor and session state is owned by DebugRouterExecutor.
   std::unique_ptr<debugrouter::processor::MessageHandler> message_handler_;
   // intermediate state, need to be deleted after connection is refactored
   MessageTransceiverPtr current_transceiver_;
-  std::shared_ptr<debugrouter::processor::Processor> current_processor_;
-  std::vector<std::shared_ptr<core::DebugRouterStateListener> >
-      state_listeners_;
+  std::unordered_map<MessageTransceiverPtr,
+                     std::shared_ptr<debugrouter::processor::Processor> >
+      connections_;
+  struct SessionRoute {
+    MessageTransceiverPtr connection;
+    int32_t target_id = -1;
+    bool is_legacy = false;
+  };
+  int32_t next_session_id_{1};
+  std::unordered_map<int32_t, SessionRoute> sessions_;
+  // Deprecated: broadcasts legacy global DebugRouter.State notifications.
   void NotifyConnectStateByMessage(ConnectionState state);
   std::string GetConnectionStateMsg(ConnectionState state);
-  std::atomic<int> handler_count_;
   // Caches the last server state requested by UpdateServerState().
   std::atomic<bool> server_running_{false};
   // Ensures UpdateServerState() has at most one executor task in flight.
@@ -199,8 +239,6 @@ class DebugRouterCore : public MessageTransceiverDelegate {
 
   std::atomic<bool> enable_all_targets_{false};
   std::atomic<bool> debug_channel_enabled_{false};
-  std::unordered_set<int32_t> enabled_target_ids_;
-  std::shared_mutex enabled_targets_mutex_;
 };
 
 }  // namespace core

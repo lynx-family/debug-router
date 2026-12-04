@@ -297,8 +297,6 @@ std::thread::id GetExecutorThreadId() {
   return promise.get_future().get();
 }
 
-void DrainExecutor() { GetExecutorThreadId(); }
-
 class ScopedSocket {
  public:
   explicit ScopedSocket(int socket = -1) : socket_(socket) {}
@@ -854,13 +852,8 @@ TEST_F(WebSocketManagerTest, ManagerDisconnectsOnlySelectedConcurrentDial) {
   LoopbackServer server;
   ASSERT_TRUE(server.IsValid());
   CountingDelegate delegate;
-  std::atomic<int> connecting_count{0};
   TransportManager manager;
-  manager.Init(&delegate, {}, [&](bool connecting) {
-    if (connecting) {
-      connecting_count.fetch_add(1, std::memory_order_relaxed);
-    }
-  });
+  manager.Init(&delegate);
   const std::string url = server.Url("/page/android");
   const std::string room = "shared-room";
   const uint64_t first_id = manager.ConnectWebSocket(url, room);
@@ -892,16 +885,16 @@ TEST_F(WebSocketManagerTest, ManagerDisconnectsOnlySelectedConcurrentDial) {
   ASSERT_TRUE(delegate.WaitForClose());
   ASSERT_EQ(delegate.ClosedConnections().size(), 1u);
   EXPECT_EQ(delegate.ClosedConnections()[0], opened[0]);
+  EXPECT_TRUE(manager.HasActiveWebSocketDial());
   ASSERT_TRUE(SendAll(second_socket.Get(), ServerTextFrame("second survives")));
   ASSERT_TRUE(delegate.WaitForMessageCount(1));
   EXPECT_EQ(delegate.Messages(), std::vector<std::string>{"second survives"});
 
-  manager.CancelLatestWebSocketDial(true);
+  manager.CancelWebSocketDial(second_id);
   ASSERT_TRUE(delegate.WaitForClose(2));
   ASSERT_EQ(delegate.ClosedConnections().size(), 2u);
   EXPECT_EQ(delegate.ClosedConnections()[1], opened[1]);
-  EXPECT_EQ(manager.GetLatestWebSocketClient(), nullptr);
-  EXPECT_EQ(connecting_count.load(std::memory_order_relaxed), 2);
+  EXPECT_FALSE(manager.HasActiveWebSocketDial());
 }
 
 TEST_F(WebSocketManagerTest, DisconnectAllClosesClientsAndCancelsPendingWork) {
@@ -981,57 +974,45 @@ TEST_F(WebSocketManagerTest, ManagerCancelsUnfinishedHandshakeWithoutRetry) {
   LoopbackServer server;
   ASSERT_TRUE(server.IsValid());
   CountingDelegate delegate;
-  std::atomic<int> connecting_count{0};
   TransportManager manager;
-  manager.Init(&delegate, {}, [&](bool connecting) {
-    if (connecting) {
-      connecting_count.fetch_add(1, std::memory_order_relaxed);
-    }
-  });
+  manager.Init(&delegate);
   const uint64_t dial_id =
       manager.ConnectWebSocket(server.Url(), "cancel-handshake");
   ASSERT_NE(dial_id, 0u);
+  EXPECT_TRUE(manager.HasActiveWebSocketDial());
   auto socket = server.Accept();
   ASSERT_TRUE(socket);
   ASSERT_TRUE(ReadHttpRequest(socket.Get()));
 
   manager.CancelWebSocketDial(dial_id);
+  EXPECT_FALSE(manager.HasActiveWebSocketDial());
   std::this_thread::sleep_for(100ms);
   EXPECT_EQ(delegate.OpenCount(), 0);
   EXPECT_EQ(delegate.FailureCount(), 0);
   EXPECT_EQ(delegate.ClosedCount(), 0);
   EXPECT_FALSE(server.Accept(2100ms));
-  EXPECT_EQ(connecting_count.load(std::memory_order_relaxed), 1);
 }
 
 TEST_F(WebSocketManagerTest, ManagerReportCanCancelConnectBeforeDial) {
   LoopbackServer server;
   ASSERT_TRUE(server.IsValid());
   CountingDelegate delegate;
-  std::atomic<int> connecting_count{0};
   TransportManager manager;
-  manager.Init(
-      &delegate,
-      [&](const std::string &event, const std::string &) {
-        if (event == "Connect") {
-          auto client = manager.GetLatestWebSocketClient();
-          ASSERT_NE(client, nullptr);
-          EXPECT_EQ(client->GetServerUrl(), server.Url("/page/android"));
-          EXPECT_EQ(client->GetRoomId(), "report-cancel");
-          manager.CancelLatestWebSocketDial();
-        }
-      },
-      [&](bool connecting) {
-        if (connecting) {
-          connecting_count.fetch_add(1, std::memory_order_relaxed);
-        }
-      });
+  manager.Init(&delegate, [&](const std::string &event, const std::string &) {
+    if (event == "Connect") {
+      auto client = manager.GetLatestWebSocketClient();
+      ASSERT_NE(client, nullptr);
+      EXPECT_EQ(client->GetServerUrl(), server.Url("/page/android"));
+      EXPECT_EQ(client->GetRoomId(), "report-cancel");
+      manager.DisconnectAll();
+    }
+  });
 
   EXPECT_EQ(
       manager.ConnectWebSocket(server.Url("/page/android"), "report-cancel"),
       0u);
+  EXPECT_FALSE(manager.HasActiveWebSocketDial());
   EXPECT_FALSE(server.Accept(100ms));
-  EXPECT_EQ(connecting_count.load(std::memory_order_relaxed), 0);
   EXPECT_EQ(delegate.OpenCount(), 0);
   EXPECT_EQ(delegate.FailureCount(), 0);
 }
@@ -1040,13 +1021,8 @@ TEST_F(WebSocketManagerTest, ManagerRetriesThreeTimesWithFreshClients) {
   LoopbackServer server;
   ASSERT_TRUE(server.IsValid());
   CountingDelegate delegate;
-  std::atomic<int> connecting_count{0};
   TransportManager manager;
-  manager.Init(&delegate, {}, [&](bool connecting) {
-    if (connecting) {
-      connecting_count.fetch_add(1, std::memory_order_relaxed);
-    }
-  });
+  manager.Init(&delegate);
   ASSERT_NE(manager.ConnectWebSocket(server.Url(), "retry-limit"), 0u);
 
   for (int attempt = 0; attempt < 4; ++attempt) {
@@ -1075,8 +1051,8 @@ TEST_F(WebSocketManagerTest, ManagerRetriesThreeTimesWithFreshClients) {
       EXPECT_NE(opened[index], opened[previous]);
     }
   }
-  EXPECT_EQ(connecting_count.load(std::memory_order_relaxed), 4);
   EXPECT_FALSE(server.Accept(2100ms));
+  EXPECT_FALSE(manager.HasActiveWebSocketDial());
   EXPECT_EQ(delegate.FailureCount(), 4);
   EXPECT_EQ(delegate.ClosedCount(), 4);
 }
@@ -1085,14 +1061,9 @@ TEST_F(WebSocketManagerTest, ManagerDestructionCancelsPendingRetry) {
   LoopbackServer server;
   ASSERT_TRUE(server.IsValid());
   CountingDelegate delegate;
-  std::atomic<int> connecting_count{0};
   {
     TransportManager manager;
-    manager.Init(&delegate, {}, [&](bool connecting) {
-      if (connecting) {
-        connecting_count.fetch_add(1, std::memory_order_relaxed);
-      }
-    });
+    manager.Init(&delegate);
     ASSERT_NE(manager.ConnectWebSocket(server.Url(), "destroy-retry"), 0u);
     auto socket = server.Accept();
     ASSERT_TRUE(socket);
@@ -1100,9 +1071,8 @@ TEST_F(WebSocketManagerTest, ManagerDestructionCancelsPendingRetry) {
     ASSERT_TRUE(SendAll(socket.Get(), "HTTP/1.1 400 Bad Request\r\n\r\n"));
     ASSERT_TRUE(delegate.WaitForFailure());
   }
-  EXPECT_EQ(connecting_count.load(std::memory_order_relaxed), 1);
   std::this_thread::sleep_for(2100ms);
-  EXPECT_EQ(connecting_count.load(std::memory_order_relaxed), 1);
+  EXPECT_FALSE(server.Accept(100ms));
   EXPECT_EQ(delegate.FailureCount(), 1);
 }
 
@@ -1222,43 +1192,42 @@ TEST_F(WebSocketManagerTest,
 }
 
 TEST_F(WebSocketManagerTest,
-       OlderRetryingDialDoesNotEmitConnectingStateOverNewerDial) {
+       HasActiveWebSocketDialReflectsDialAndRetryLifecycle) {
   LoopbackServer server;
   ASSERT_TRUE(server.IsValid());
   CountingDelegate delegate;
-  std::mutex state_mutex;
-  std::vector<bool> connecting_states;
   TransportManager manager;
-  manager.Init(&delegate, {}, [&](bool connecting) {
-    std::lock_guard<std::mutex> lock(state_mutex);
-    connecting_states.push_back(connecting);
-  });
+  manager.Init(&delegate);
+  EXPECT_FALSE(manager.HasActiveWebSocketDial());
 
-  ASSERT_NE(manager.ConnectWebSocket(server.Url("/old"), "old-room"), 0u);
-  auto old_socket = server.Accept();
-  ASSERT_TRUE(old_socket);
-  ASSERT_TRUE(ReadHttpRequest(old_socket.Get()));
-  ASSERT_TRUE(SendAll(old_socket.Get(), "HTTP/1.1 400 Bad Request\r\n\r\n"));
+  const uint64_t dial_id =
+      manager.ConnectWebSocket(server.Url("/retry"), "retry-room");
+  ASSERT_NE(dial_id, 0u);
+  EXPECT_TRUE(manager.HasActiveWebSocketDial());
+
+  auto first_socket = server.Accept();
+  ASSERT_TRUE(first_socket);
+  ASSERT_TRUE(ReadHttpRequest(first_socket.Get()));
+  ASSERT_TRUE(SendAll(first_socket.Get(), "HTTP/1.1 400 Bad Request\r\n\r\n"));
   ASSERT_TRUE(delegate.WaitForFailure());
 
-  ASSERT_NE(manager.ConnectWebSocket(server.Url("/new"), "new-room"), 0u);
-  auto new_socket = server.Accept();
-  ASSERT_TRUE(new_socket);
-  ASSERT_TRUE(CompleteUpgrade(new_socket.Get()));
-  ASSERT_TRUE(delegate.WaitForOpen());
-
-  auto old_retry_socket = server.Accept(4s);
-  ASSERT_TRUE(old_retry_socket);
-  ASSERT_TRUE(CompleteUpgrade(old_retry_socket.Get()));
-  ASSERT_TRUE(delegate.WaitForOpen(2));
-  DrainExecutor();
-
-  {
-    std::lock_guard<std::mutex> lock(state_mutex);
-    EXPECT_EQ(connecting_states, (std::vector<bool>{true, true}));
+  const auto gap_deadline = std::chrono::steady_clock::now() + 500ms;
+  while (manager.HasActiveWebSocketDial() &&
+         std::chrono::steady_clock::now() < gap_deadline) {
+    std::this_thread::sleep_for(5ms);
   }
-  manager.DisconnectAll();
-  ASSERT_TRUE(delegate.WaitForClose(2));
+  EXPECT_FALSE(manager.HasActiveWebSocketDial());
+
+  auto retry_socket = server.Accept(4s);
+  ASSERT_TRUE(retry_socket);
+  EXPECT_TRUE(manager.HasActiveWebSocketDial());
+  ASSERT_TRUE(CompleteUpgrade(retry_socket.Get()));
+  ASSERT_TRUE(delegate.WaitForOpen(1));
+  EXPECT_TRUE(manager.HasActiveWebSocketDial());
+
+  manager.CancelWebSocketDial(dial_id);
+  EXPECT_FALSE(manager.HasActiveWebSocketDial());
+  ASSERT_TRUE(delegate.WaitForClose(1));
 }
 
 #endif  // !defined(_WIN32)

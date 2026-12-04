@@ -78,6 +78,8 @@ class DEBUG_ROUTER_EXPORT DebugRouter {
 
   bool HandleSchema(const std::string &schema);
 
+  // Deprecated: returns whether any connection is active; prefer per-connection
+  // / session state.
   bool IsConnected();
 
   void SetAppInfo(const std::unordered_map<std::string, std::string> &app_info);
@@ -86,6 +88,8 @@ class DEBUG_ROUTER_EXPORT DebugRouter {
 
   std::string GetAppInfoByKey(const std::string &key);
 
+  // Deprecated: global state listener aggregates events across connections;
+  // prefer per-connection / session state.
   void AddStateListener(
       const std::shared_ptr<DebugRouterStateListener> &listener);
 

@@ -275,12 +275,9 @@ TransportManager::~TransportManager() {
   }
 }
 
-void TransportManager::Init(
-    core::MessageTransceiverDelegate *delegate, TransportReportCallback report,
-    std::function<void(bool)> websocket_connecting_state_changed) {
+void TransportManager::Init(core::MessageTransceiverDelegate *delegate,
+                            TransportReportCallback report) {
   report_ = std::move(report);
-  websocket_connecting_state_changed_ =
-      std::move(websocket_connecting_state_changed);
   websocket_listener_ =
       std::make_shared<WebSocketConnectionListener>(*this, delegate);
   websocket_task_ = std::make_shared<WebSocketTask>();
@@ -329,12 +326,6 @@ uint64_t TransportManager::ConnectWebSocket(const std::string &url,
   if (!IsWebSocketDialActive(dial)) {
     return 0;
   }
-  if (websocket_connecting_state_changed_) {
-    websocket_connecting_state_changed_(true);
-    if (!IsWebSocketDialActive(dial)) {
-      return 0;
-    }
-  }
   if (!websocket_task_->Post(
           [this, dial]() { StartWebSocketAttempt(dial, false); })) {
     RejectWebSocketAttempt(dial);
@@ -369,23 +360,12 @@ void TransportManager::StartWebSocketAttempt(
     category["url"] = client->GetServerUrl();
     category["room"] = client->GetRoomId();
     ReportWebSocketEvent("Reconnect", category.toStyledString());
-    bool should_notify_connecting = false;
-    {
-      std::lock_guard lock(mutex_);
-      if (websocket_shutting_down_ ||
-          websocket_dials_.find(dial->id) == websocket_dials_.end() ||
-          dial->cancelled) {
-        return;
-      }
-      should_notify_connecting =
-          websocket_connecting_state_changed_ && latest_websocket_dial_ == dial;
-    }
-    if (should_notify_connecting) {
-      PostConnectingStateChanged(dial, true, true);
+    if (!IsWebSocketDialActive(dial)) {
+      return;
     }
   }
   if (!client->Connect(client->GetServerUrl())) {
-    RejectWebSocketAttempt(dial, true);
+    RejectWebSocketAttempt(dial);
   }
 }
 
@@ -398,14 +378,11 @@ bool TransportManager::IsWebSocketDialActive(
 }
 
 void TransportManager::RejectWebSocketAttempt(
-    const std::shared_ptr<WebSocketDial> &dial, bool on_worker,
-    bool erase_dial) {
-  bool notify = false;
+    const std::shared_ptr<WebSocketDial> &dial, bool erase_dial) {
   {
     std::lock_guard lock(mutex_);
     auto it = websocket_dials_.find(dial->id);
     if (it != websocket_dials_.end()) {
-      notify = !dial->cancelled && latest_websocket_dial_ == dial;
       dial->retry_pending = false;
       if (erase_dial) {
         websocket_dials_.erase(it);
@@ -413,32 +390,6 @@ void TransportManager::RejectWebSocketAttempt(
     }
   }
   LOGW("WebSocket connection attempt rejected: shared worker unavailable");
-  if (!notify || !websocket_connecting_state_changed_) {
-    return;
-  }
-  if (on_worker) {
-    PostConnectingStateChanged(dial, false, false);
-  } else {
-    websocket_connecting_state_changed_(false);
-  }
-}
-
-void TransportManager::PostConnectingStateChanged(
-    const std::shared_ptr<WebSocketDial> &dial, bool connecting,
-    bool require_in_map) {
-  websocket_listener_->PostToExecutor(
-      [this, dial, connecting, require_in_map]() {
-        {
-          std::lock_guard lock(mutex_);
-          if (websocket_shutting_down_ || dial->cancelled ||
-              latest_websocket_dial_ != dial ||
-              (require_in_map &&
-               websocket_dials_.find(dial->id) == websocket_dials_.end())) {
-            return;
-          }
-        }
-        websocket_connecting_state_changed_(connecting);
-      });
 }
 
 void TransportManager::ScheduleWebSocketDialClose(
@@ -495,26 +446,39 @@ void TransportManager::DisconnectAll() {
   socket_server_->DisconnectAllClients();
 }
 
-void TransportManager::CancelLatestWebSocketDial(bool clear_latest) {
-  uint64_t id = 0;
-  {
-    std::lock_guard lock(mutex_);
-    if (latest_websocket_dial_) {
-      id = latest_websocket_dial_->id;
-      if (clear_latest) {
-        latest_websocket_dial_.reset();
-      }
+bool TransportManager::HasActiveWebSocketDial() const {
+  std::lock_guard lock(mutex_);
+  if (websocket_shutting_down_) {
+    return false;
+  }
+  for (const auto &entry : websocket_dials_) {
+    if (!entry.second->cancelled && !entry.second->retry_pending) {
+      return true;
     }
   }
-  if (id != 0) {
-    CancelWebSocketDial(id);
-  }
+  return false;
 }
 
 std::shared_ptr<WebSocketClient> TransportManager::GetLatestWebSocketClient()
     const {
   std::lock_guard lock(mutex_);
   return latest_websocket_dial_ ? latest_websocket_dial_->client : nullptr;
+}
+
+std::string TransportManager::GetLatestWebSocketRoomId() const {
+  std::lock_guard lock(mutex_);
+  if (latest_websocket_dial_ && latest_websocket_dial_->client) {
+    return latest_websocket_dial_->client->GetRoomId();
+  }
+  return "";
+}
+
+std::string TransportManager::GetLatestWebSocketServerUrl() const {
+  std::lock_guard lock(mutex_);
+  if (latest_websocket_dial_ && latest_websocket_dial_->client) {
+    return latest_websocket_dial_->client->GetServerUrl();
+  }
+  return "";
 }
 
 std::shared_ptr<TransportManager::WebSocketDial>
@@ -571,7 +535,7 @@ void TransportManager::RetryWebSocket(
   if (!websocket_task_->PostDelayed(
           [this, dial]() { StartWebSocketAttempt(dial, true); },
           std::chrono::milliseconds(2000))) {
-    RejectWebSocketAttempt(dial, true, false);
+    RejectWebSocketAttempt(dial, false);
   }
 }
 

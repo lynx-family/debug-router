@@ -37,6 +37,10 @@ extern const char *kRemoteDebugProtocolBodyData4Custom4MessageHandler;
 extern const char *kRemoteDebugProtocolBodyData4Custom4TargetList;
 extern const char *kRemoteDebugProtocolBodyData4Custom4OpenSession;
 extern const char *kRemoteDebugProtocolBodyData4Custom4CloseSession;
+extern const char *kRemoteDebugProtocolBodyData4Custom4CreateSession;
+extern const char *kRemoteDebugProtocolBodyData4Custom4SessionCreated;
+extern const char *kRemoteDebugProtocolBodyData4Custom4DestroySession;
+extern const char *kRemoteDebugProtocolBodyData4Custom4SessionDestroyed;
 extern const char *kRemoteDebugProtocolBodyData4Custom4D2RStopAtEntry;
 extern const char *kRemoteDebugProtocolBodyData4Custom4R2DStopAtEntry;
 extern const char *kRemoteDebugProtocolBodyData4Custom4D2RStopLepusAtEntry;
@@ -50,6 +54,8 @@ extern const char *kKeyType;
 extern const char *kKeyInfo;
 extern const char *kKeyClientId;
 extern const char *kLegacyTargetId;
+extern const char *kKeyTargetId;
+extern const char *kKeyRequestId;
 extern const char *kKeyUrl;
 extern const char *kKeyCode;
 extern const char *kKeyMessage;
@@ -180,6 +186,7 @@ struct TargetInfo {
 
 struct CustomData4TargetList : public Stringifiable {
   std::vector<std::shared_ptr<TargetInfo>> list_;
+  bool include_target_id_ = false;
 
   ~CustomData4TargetList() override = default;
 
@@ -188,6 +195,9 @@ struct CustomData4TargetList : public Stringifiable {
     for (std::shared_ptr<TargetInfo> it : list_) {
       Json::Value targetItem(Json::objectValue);
       targetItem[kLegacyTargetId] = it->target_id_;
+      if (include_target_id_) {
+        targetItem[kKeyTargetId] = it->target_id_;
+      }
       targetItem[kKeyUrl] = it->url_;
       targetItem[kKeyType] = it->type_;
       v[v.size()] = targetItem;
@@ -257,12 +267,13 @@ struct CustomData4CDP : public Stringifiable {
   RemoteDebugPrococolClientId client_id_;
   std::string message_;
   bool is_object_ = false;
+  bool use_target_id_key_ = false;
 
   ~CustomData4CDP() override = default;
 
   void Stringify(Json::Value &ref) override {
     Json::Value v(Json::objectValue);
-    v[kLegacyTargetId] = target_id_;
+    v[use_target_id_key_ ? kKeyTargetId : kLegacyTargetId] = target_id_;
     v[kKeyClientId] = client_id_;
     if (is_object_) {
       Json::Reader reader;
@@ -298,6 +309,41 @@ struct CustomData4ListTargets : public Stringifiable {
   }
 };
 
+struct CustomData4CreateSession : public Stringifiable {
+  RemoteDebugPrococolClientId client_id_ = 0;
+  int32_t target_id_ = -1;
+  std::optional<std::string> request_id_;
+
+  void Stringify(Json::Value &data) override;
+  static std::shared_ptr<CustomData4CreateSession> Parse(
+      const Json::Value &payload);
+};
+
+struct CustomData4SessionCreated : public Stringifiable {
+  RemoteDebugPrococolClientId client_id_ = 0;
+  int32_t target_id_ = -1;
+  int32_t session_id_ = -1;
+  std::optional<std::string> request_id_;
+  std::optional<int32_t> error_code_;
+  std::optional<std::string> error_message_;
+
+  void Stringify(Json::Value &data) override;
+  static std::shared_ptr<CustomData4SessionCreated> Parse(
+      const Json::Value &payload);
+};
+
+struct CustomData4SessionId : public Stringifiable {
+  RemoteDebugPrococolClientId client_id_ = 0;
+  int32_t session_id_ = -1;
+
+  void Stringify(Json::Value &data) override;
+  static std::shared_ptr<CustomData4SessionId> Parse(
+      const Json::Value &payload);
+};
+
+using CustomData4DestroySession = CustomData4SessionId;
+using CustomData4SessionDestroyed = CustomData4SessionId;
+
 struct AppProtocolData : public Stringifiable {
   RemoteDebugPrococolClientId client_id_;
   std::shared_ptr<AppMessageData> app_message_data_;
@@ -325,6 +371,9 @@ struct RemoteDebugProtocolBodyData4Custom : public Stringifiable {
   std::shared_ptr<CustomData4ListTargets>
       list_targets_data_;  // is diffent from CustomData4TargetList !!
   std::shared_ptr<AppProtocolData> app_protocol_data_;
+  std::shared_ptr<CustomData4CreateSession> create_session_data_;
+  std::shared_ptr<CustomData4SessionCreated> session_created_data_;
+  std::shared_ptr<CustomData4SessionId> session_id_data_;
   bool should_stop_at_entry_;
   bool should_stop_lepus_at_entry_;
   RemoteDebugPrococolClientId client_id_;
@@ -336,7 +385,7 @@ struct RemoteDebugProtocolBodyData4Custom : public Stringifiable {
     v[kKeyType] = type_;
     v[kKeySender] = client_id_;
 
-    if (Is4TargetList()) {
+    if (Is4TargetList() && target_data_list_) {
       this->target_data_list_->Stringify(v[kKeyData]);
       // concatenate signature data
       Json::FastWriter writer;
@@ -353,9 +402,16 @@ struct RemoteDebugProtocolBodyData4Custom : public Stringifiable {
       v[kKeyData] = should_stop_at_entry_;
     } else if (Is4R2DStopLepusAtEntry()) {
       v[kKeyData] = should_stop_lepus_at_entry_;
-    } else if (Is4MessageHandler()) {
+    } else if (Is4MessageHandler() && app_protocol_data_) {
       app_protocol_data_->Stringify(v[kKeyData]);
-    } else {
+    } else if (Is4CreateSession() && create_session_data_) {
+      create_session_data_->Stringify(v[kKeyData]);
+    } else if (Is4SessionCreated() && session_created_data_) {
+      session_created_data_->Stringify(v[kKeyData]);
+    } else if ((Is4DestroySession() || Is4SessionDestroyed()) &&
+               session_id_data_) {
+      session_id_data_->Stringify(v[kKeyData]);
+    } else if (cdp_data_) {
       this->cdp_data_->Stringify(v[kKeyData]);
     }
     ref = v;
@@ -368,6 +424,30 @@ struct RemoteDebugProtocolBodyData4Custom : public Stringifiable {
   }
   std::shared_ptr<CustomData4TargetList> AsTargetList() {
     return target_data_list_;
+  }
+  bool Is4CreateSession() {
+    return type_ == kRemoteDebugProtocolBodyData4Custom4CreateSession;
+  }
+  std::shared_ptr<CustomData4CreateSession> AsCreateSession() {
+    return create_session_data_;
+  }
+  bool Is4SessionCreated() {
+    return type_ == kRemoteDebugProtocolBodyData4Custom4SessionCreated;
+  }
+  std::shared_ptr<CustomData4SessionCreated> AsSessionCreated() {
+    return session_created_data_;
+  }
+  bool Is4DestroySession() {
+    return type_ == kRemoteDebugProtocolBodyData4Custom4DestroySession;
+  }
+  std::shared_ptr<CustomData4DestroySession> AsDestroySession() {
+    return session_id_data_;
+  }
+  bool Is4SessionDestroyed() {
+    return type_ == kRemoteDebugProtocolBodyData4Custom4SessionDestroyed;
+  }
+  std::shared_ptr<CustomData4SessionDestroyed> AsSessionDestroyed() {
+    return session_id_data_;
   }
   bool Is4R2DStopAtEntry() {
     return type_.compare(kRemoteDebugProtocolBodyData4Custom4R2DStopAtEntry) ==
@@ -533,6 +613,18 @@ std::shared_ptr<RemoteDebugProtocolBody> CreateProtocolBody4Init(
 std::shared_ptr<RemoteDebugProtocolBody> CreateProtocolBody4RoomJoined(
     const char *room_id, RemoteDebugPrococolClientId client_id);
 std::shared_ptr<RemoteDebugProtocolBody> CreateProtocolBody4Registerd();
+std::shared_ptr<RemoteDebugProtocolBody> CreateProtocolBody4CreateSession(
+    RemoteDebugPrococolClientId sender_client_id,
+    std::shared_ptr<CustomData4CreateSession> data);
+std::shared_ptr<RemoteDebugProtocolBody> CreateProtocolBody4SessionCreated(
+    RemoteDebugPrococolClientId sender_client_id,
+    std::shared_ptr<CustomData4SessionCreated> data);
+std::shared_ptr<RemoteDebugProtocolBody> CreateProtocolBody4DestroySession(
+    RemoteDebugPrococolClientId sender_client_id,
+    std::shared_ptr<CustomData4DestroySession> data);
+std::shared_ptr<RemoteDebugProtocolBody> CreateProtocolBody4SessionDestroyed(
+    RemoteDebugPrococolClientId sender_client_id,
+    std::shared_ptr<CustomData4SessionDestroyed> data);
 std::shared_ptr<RemoteDebugProtocolBody> CreateProtocolBody4ChangeRoomServer(
     RemoteDebugPrococolClientId client_id, RemoteDebugProtocolRoomId room_id,
     const std::string &url);

@@ -23,20 +23,19 @@ class TransportManager {
  public:
   ~TransportManager();
   void Init(core::MessageTransceiverDelegate *delegate,
-            TransportReportCallback report = {},
-            // true starts a connection attempt; false rolls back a rejected
-            // attempt when the shared worker cannot accept it.
-            std::function<void(bool)> websocket_connecting_state_changed = {});
+            TransportReportCallback report = {});
   void ShutdownWebSockets();
   uint64_t ConnectWebSocket(const std::string &url, const std::string &room);
   void CancelWebSocketDial(uint64_t dial_id);
   void Disconnect(const std::shared_ptr<core::MessageTransceiver> &connection);
   void DisconnectAll();
+  bool HasActiveWebSocketDial() const;
 
   // intermediate state, need to be deleted after connection is refactored
   // The legacy SDK API still selects the latest WebSocket dial.
-  void CancelLatestWebSocketDial(bool clear_latest = false);
   std::shared_ptr<WebSocketClient> GetLatestWebSocketClient() const;
+  std::string GetLatestWebSocketRoomId() const;
+  std::string GetLatestWebSocketServerUrl() const;
   bool ShouldNotifyWebSocketTermination(
       const std::shared_ptr<core::MessageTransceiver> &connection) const;
 
@@ -51,6 +50,7 @@ class TransportManager {
     return socket_server_ ? socket_server_->GetListeningPort()
                           : socket_server::kInvalidPort;
   }
+  bool HasTcpServer() const { return socket_server_ != nullptr; }
 
 #if defined(DEBUGROUTER_ENABLE_IOS_USB_START_PORT)
   bool SetTcpStartPort(int32_t start_port) {
@@ -84,9 +84,7 @@ class TransportManager {
   void StartWebSocketAttempt(const std::shared_ptr<WebSocketDial> &dial,
                              bool reconnect);
   void RejectWebSocketAttempt(const std::shared_ptr<WebSocketDial> &dial,
-                              bool on_worker = false, bool erase_dial = true);
-  void PostConnectingStateChanged(const std::shared_ptr<WebSocketDial> &dial,
-                                  bool connecting, bool require_in_map);
+                              bool erase_dial = true);
   void ScheduleWebSocketDialClose(
       uint64_t dial_id, const std::shared_ptr<WebSocketClient> &client);
   bool IsWebSocketDialActive(const std::shared_ptr<WebSocketDial> &dial) const;
@@ -107,7 +105,6 @@ class TransportManager {
   std::shared_ptr<WebSocketConnectionListener> websocket_listener_;
   std::shared_ptr<WebSocketTask> websocket_task_;
   TransportReportCallback report_;
-  std::function<void(bool)> websocket_connecting_state_changed_;
   const core::MessageTransceiver *active_termination_client_ = nullptr;
   bool active_termination_notify_ = true;
   std::shared_ptr<socket_server::SocketServerConnectionListener> listener_;
@@ -119,20 +116,21 @@ class WebSocketClient;
 
 class TransportManager {
  public:
-  void Init(core::MessageTransceiverDelegate *, TransportReportCallback = {},
-            std::function<void(bool)> = {}) {}
+  void Init(core::MessageTransceiverDelegate *, TransportReportCallback = {}) {}
   void ShutdownWebSockets() {}
   void CancelWebSocketDial(uint64_t) {}
   void Disconnect(const std::shared_ptr<core::MessageTransceiver> &) {}
   void DisconnectAll() {}
+  bool HasActiveWebSocketDial() const { return false; }
 
   uint64_t ConnectWebSocket(const std::string &, const std::string &) {
     return 0;
   }
-  void CancelLatestWebSocketDial(bool = false) {}
   std::shared_ptr<WebSocketClient> GetLatestWebSocketClient() const {
     return nullptr;
   }
+  std::string GetLatestWebSocketRoomId() const { return ""; }
+  std::string GetLatestWebSocketServerUrl() const { return ""; }
   bool ShouldNotifyWebSocketTermination(
       const std::shared_ptr<core::MessageTransceiver> &) const {
     return true;
@@ -144,6 +142,7 @@ class TransportManager {
       bool = false) {}
 
   int32_t GetTcpListeningPort() const { return socket_server::kInvalidPort; }
+  bool HasTcpServer() const { return false; }
 
 #if defined(DEBUGROUTER_ENABLE_IOS_USB_START_PORT)
   bool SetTcpStartPort(int32_t) { return false; }

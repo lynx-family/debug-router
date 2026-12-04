@@ -18,6 +18,7 @@ namespace processor {
 extern const char *kDebugRouterErrorMessage;
 extern const int kDebugRouterErrorCode;
 
+// All Processor methods must run on DebugRouterExecutor.
 class Processor {
  public:
   Processor(core::MessageTransceiverPtr connection,
@@ -29,7 +30,10 @@ class Processor {
   void FlushTargetList();
 
  private:
-  void registerDevice();
+  void registerDevice(const protocol::RemoteDebugProtocolBodyData4Init &init);
+  bool IsSessionProtocol() const;
+  void createSession(
+      const std::shared_ptr<protocol::CustomData4CreateSession> &create_data);
   void joinRoom();
   void reportError(const std::string &error);
   void targetList();
@@ -43,9 +47,9 @@ class Processor {
   std::string wrapStopAtEntryMessage(const std::string &type,
                                      const std::string &message) const;
 
-  core::MessageTransceiverPtr connection_;
-  MessageHandler *message_handler_;
-  protocol::RemoteDebugPrococolClientId client_id_ = 0;
+  const core::MessageTransceiverPtr connection_;
+  MessageHandler *const message_handler_;
+  protocol::RemoteDebugPrococolClientId client_id_{0};
   std::optional<protocol::ProtocolVersion> negotiated_version_;
 
   void process(const Json::Value &root);
