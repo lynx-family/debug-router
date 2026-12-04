@@ -5,6 +5,9 @@
 #ifndef DEBUGROUTER_NATIVE_PROCESSOR_MESSAGE_HANDLER_H_
 #define DEBUGROUTER_NATIVE_PROCESSOR_MESSAGE_HANDLER_H_
 
+#include <cstdint>
+#include <optional>
+#include <string>
 #include <unordered_map>
 
 #include "debug_router/native/core/message_transceiver.h"
@@ -12,11 +15,19 @@
 namespace debugrouter {
 namespace processor {
 
+struct CreateSessionResult {
+  int32_t session_id = -1;
+  std::optional<int32_t> error_code;
+  std::optional<std::string> error_message;
+};
+
 class MessageHandler {
  public:
   virtual ~MessageHandler() {}
   virtual std::unordered_map<std::string, std::string> GetClientInfo() = 0;
   virtual std::unordered_map<int, std::string> GetTargetList() = 0;
+  virtual CreateSessionResult CreateSession(
+      const core::MessageTransceiverPtr &source, int32_t target_id) = 0;
   virtual void OnMessage(const core::MessageTransceiverPtr &source,
                          const std::string &type, int target_id,
                          const std::string &message) = 0;

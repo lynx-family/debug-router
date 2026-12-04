@@ -58,6 +58,22 @@ bool NegotiateProtocolVersion(const std::string &peer,
   return true;
 }
 
+bool HasValidSessionTargetFields(const Json::Value &payload) {
+  return payload.isObject() && payload[kKeyClientId].isInt() &&
+         payload[kKeyTargetId].isInt() &&
+         (!payload.isMember(kKeyRequestId) ||
+          payload[kKeyRequestId].isString());
+}
+
+std::shared_ptr<RemoteDebugProtocolBody> MakeSessionBody(
+    const char *type, RemoteDebugPrococolClientId sender_client_id) {
+  auto custom = std::make_shared<RemoteDebugProtocolBodyData4Custom>();
+  custom->type_ = type;
+  custom->client_id_ = sender_client_id;
+  return std::make_shared<RemoteDebugProtocolBody>(
+      kRemoteDebugServerEvent4Custom, custom);
+}
+
 }  // namespace
 
 const char *kRemoteDebugServerEvent4Unknow = "unknown";
@@ -79,6 +95,13 @@ const char *kRemoteDebugProtocolBodyData4Custom4TargetList = "SessionList";
 // Obsoleted legacy protocol: historical messages, not new Session APIs.
 const char *kRemoteDebugProtocolBodyData4Custom4OpenSession = "OpenSession";
 const char *kRemoteDebugProtocolBodyData4Custom4CloseSession = "CloseSession";
+const char *kRemoteDebugProtocolBodyData4Custom4CreateSession = "CreateSession";
+const char *kRemoteDebugProtocolBodyData4Custom4SessionCreated =
+    "SessionCreated";
+const char *kRemoteDebugProtocolBodyData4Custom4DestroySession =
+    "DestroySession";
+const char *kRemoteDebugProtocolBodyData4Custom4SessionDestroyed =
+    "SessionDestroyed";
 const char *kRemoteDebugProtocolBodyData4Custom4D2RStopAtEntry =
     "D2RStopAtEntry";
 const char *kRemoteDebugProtocolBodyData4Custom4R2DStopAtEntry =
@@ -95,8 +118,10 @@ const char *kKeyRoom = "room";
 const char *kKeyType = "type";
 const char *kKeyInfo = "info";
 const char *kKeyClientId = "client_id";
-// Obsoleted legacy protocol: session_id is a Target ID.
+// Legacy target messages carry the target ID in the session_id field.
 const char *kLegacyTargetId = "session_id";
+const char *kKeyTargetId = "target_id";
+const char *kKeyRequestId = "request_id";
 const char *kKeyUrl = "url";
 const char *kKeyCode = "code";
 const char *kKeyMessage = "message";
@@ -115,6 +140,87 @@ const char *kKeyReconnect = "reconnect";
 const char *kRuntimeType = "runtime";
 
 const char *kSignatureSalt = "OGJjNmMyYWFhOWE5ZjE3ZDlkZTllY2E1OTZkOTA3ZjI";
+
+void CustomData4CreateSession::Stringify(Json::Value &data) {
+  data = Json::Value(Json::objectValue);
+  data[kKeyClientId] = client_id_;
+  data[kKeyTargetId] = target_id_;
+  if (request_id_.has_value()) {
+    data[kKeyRequestId] = *request_id_;
+  }
+}
+
+std::shared_ptr<CustomData4CreateSession> CustomData4CreateSession::Parse(
+    const Json::Value &payload) {
+  if (!HasValidSessionTargetFields(payload)) {
+    return nullptr;
+  }
+  auto data = std::make_shared<CustomData4CreateSession>();
+  data->client_id_ = payload[kKeyClientId].asInt();
+  data->target_id_ = payload[kKeyTargetId].asInt();
+  if (payload.isMember(kKeyRequestId)) {
+    data->request_id_ = payload[kKeyRequestId].asString();
+  }
+  return data;
+}
+
+void CustomData4SessionCreated::Stringify(Json::Value &data) {
+  data = Json::Value(Json::objectValue);
+  data[kKeyClientId] = client_id_;
+  data[kKeyTargetId] = target_id_;
+  data[kLegacyTargetId] = session_id_;
+  if (request_id_.has_value()) {
+    data[kKeyRequestId] = *request_id_;
+  }
+  if (error_code_.has_value()) {
+    auto &error = data[kKeyError];
+    error[kKeyCode] = *error_code_;
+    error[kKeyMessage] = error_message_.value_or("");
+  }
+}
+
+std::shared_ptr<CustomData4SessionCreated> CustomData4SessionCreated::Parse(
+    const Json::Value &payload) {
+  if (!HasValidSessionTargetFields(payload) ||
+      !payload[kLegacyTargetId].isInt()) {
+    return nullptr;
+  }
+  auto data = std::make_shared<CustomData4SessionCreated>();
+  if (payload.isMember(kKeyError)) {
+    const auto &error = payload[kKeyError];
+    if (!error.isObject() || !error[kKeyCode].isInt() ||
+        !error[kKeyMessage].isString()) {
+      return nullptr;
+    }
+    data->error_code_ = error[kKeyCode].asInt();
+    data->error_message_ = error[kKeyMessage].asString();
+  }
+  data->client_id_ = payload[kKeyClientId].asInt();
+  data->target_id_ = payload[kKeyTargetId].asInt();
+  data->session_id_ = payload[kLegacyTargetId].asInt();
+  if (payload.isMember(kKeyRequestId)) {
+    data->request_id_ = payload[kKeyRequestId].asString();
+  }
+  return data;
+}
+
+void CustomData4SessionId::Stringify(Json::Value &data) {
+  data = Json::Value(Json::objectValue);
+  data[kKeyClientId] = client_id_;
+  data[kLegacyTargetId] = session_id_;
+}
+
+std::shared_ptr<CustomData4SessionId> CustomData4SessionId::Parse(
+    const Json::Value &payload) {
+  if (!payload.isObject() || !payload[kKeyClientId].isInt() ||
+      !payload[kLegacyTargetId].isInt()) {
+    return nullptr;
+  }
+  auto data = std::make_shared<CustomData4SessionId>();
+  data->client_id_ = payload[kKeyClientId].asInt();
+  data->session_id_ = payload[kLegacyTargetId].asInt();
+  return data;
+}
 
 bool RemoteDebugProtocolBody::IsProtocolBody4Init() {
   return event_.compare(kRemoteDebugServerEvent4Init) == 0;
@@ -189,6 +295,42 @@ RemoteDebugProtocolBody::AsCustom() {
 }
 
 namespace RemoteDebugProtocol {
+
+std::shared_ptr<RemoteDebugProtocolBody> CreateProtocolBody4CreateSession(
+    RemoteDebugPrococolClientId sender_client_id,
+    std::shared_ptr<CustomData4CreateSession> data) {
+  auto body = MakeSessionBody(kRemoteDebugProtocolBodyData4Custom4CreateSession,
+                              sender_client_id);
+  body->AsCustom()->create_session_data_ = std::move(data);
+  return body;
+}
+
+std::shared_ptr<RemoteDebugProtocolBody> CreateProtocolBody4SessionCreated(
+    RemoteDebugPrococolClientId sender_client_id,
+    std::shared_ptr<CustomData4SessionCreated> data) {
+  auto body = MakeSessionBody(
+      kRemoteDebugProtocolBodyData4Custom4SessionCreated, sender_client_id);
+  body->AsCustom()->session_created_data_ = std::move(data);
+  return body;
+}
+
+std::shared_ptr<RemoteDebugProtocolBody> CreateProtocolBody4DestroySession(
+    RemoteDebugPrococolClientId sender_client_id,
+    std::shared_ptr<CustomData4DestroySession> data) {
+  auto body = MakeSessionBody(
+      kRemoteDebugProtocolBodyData4Custom4DestroySession, sender_client_id);
+  body->AsCustom()->session_id_data_ = std::move(data);
+  return body;
+}
+
+std::shared_ptr<RemoteDebugProtocolBody> CreateProtocolBody4SessionDestroyed(
+    RemoteDebugPrococolClientId sender_client_id,
+    std::shared_ptr<CustomData4SessionDestroyed> data) {
+  auto body = MakeSessionBody(
+      kRemoteDebugProtocolBodyData4Custom4SessionDestroyed, sender_client_id);
+  body->AsCustom()->session_id_data_ = std::move(data);
+  return body;
+}
 
 std::shared_ptr<RemoteDebugProtocolBody> CreateProtocolBody4Init(
     const RemoteDebugPrococolClientId client_id,
@@ -489,9 +631,39 @@ std::shared_ptr<RemoteDebugProtocolBody> Parse(const Json::Value &value) {
             }
           }
 
+          const std::string type = message_type.asString();
+          if (type == kRemoteDebugProtocolBodyData4Custom4CreateSession) {
+            auto session = CustomData4CreateSession::Parse(payload);
+            return session ? CreateProtocolBody4CreateSession(sender.asInt(),
+                                                              session)
+                           : nullptr;
+          }
+          if (type == kRemoteDebugProtocolBodyData4Custom4SessionCreated) {
+            auto session = CustomData4SessionCreated::Parse(payload);
+            return session ? CreateProtocolBody4SessionCreated(sender.asInt(),
+                                                               session)
+                           : nullptr;
+          }
+          if (type == kRemoteDebugProtocolBodyData4Custom4DestroySession) {
+            auto session = CustomData4DestroySession::Parse(payload);
+            return session ? CreateProtocolBody4DestroySession(sender.asInt(),
+                                                               session)
+                           : nullptr;
+          }
+          if (type == kRemoteDebugProtocolBodyData4Custom4SessionDestroyed) {
+            auto session = CustomData4SessionDestroyed::Parse(payload);
+            return session ? CreateProtocolBody4SessionDestroyed(sender.asInt(),
+                                                                 session)
+                           : nullptr;
+          }
+
           // parsing custom data 4 cdp & other
           if (payload.isObject()) {
-            const Json::Value &target_id = payload[kLegacyTargetId];
+            const bool use_target_id_key =
+                type != kRemoteDebugProtocolBodyData4CDP &&
+                payload.isMember(kKeyTargetId);
+            const Json::Value &target_id =
+                payload[use_target_id_key ? kKeyTargetId : kLegacyTargetId];
             const Json::Value &client_id = payload[kKeyClientId];
             const Json::Value &message = payload[kKeyMessage];
             std::shared_ptr<CustomData4CDP> cdp =
@@ -500,14 +672,14 @@ std::shared_ptr<RemoteDebugProtocolBody> Parse(const Json::Value &value) {
                 (message.isString() || message.isObject())) {
               cdp->client_id_ = client_id.asInt();
               cdp->target_id_ = target_id.asInt();
+              cdp->use_target_id_key_ = use_target_id_key;
               if (message.isString()) {
                 cdp->message_ = message.asString();
               } else {
                 Json::FastWriter fastWriter;
                 cdp->message_ = fastWriter.write(message);
               }
-              return CreateProtocolBody4Custom(message_type.asString(),
-                                               sender.asInt(), cdp);
+              return CreateProtocolBody4Custom(type, sender.asInt(), cdp);
             }
           }
         }

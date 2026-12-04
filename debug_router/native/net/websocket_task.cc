@@ -10,7 +10,6 @@
 #include <cstring>
 #include <exception>
 
-#include "debug_router/native/core/target_filter_util.h"
 #include "debug_router/native/core/util.h"
 #include "debug_router/native/net/websocket_client.h"
 
@@ -904,9 +903,7 @@ bool WebSocketTask::ParseFrames(const Client &client) {
         util::VerboseMessageLogLevel::kInfo) {
       LOGI("[RX]:" << message);
     }
-    if (!core::internal::ShouldDropIncomingByTargetFilter(message,
-                                                          "WebSocket") &&
-        client->listener_) {
+    if (client->listener_) {
       client->listener_->OnMessage(client, message);
     }
   }
