@@ -1,6 +1,7 @@
 // Copyright 2026 The Lynx Authors. All rights reserved.
 // Licensed under the Apache License, Version 2.0.
 
+const createTestConnector = require("../../../helpers/create_test_connector");
 const assert = require("assert");
 const fs = require("fs");
 const os = require("os");
@@ -44,7 +45,6 @@ async function main() {
     enableDesktop: false,
     enableNetworkDevice: true,
     networkDeviceOpt,
-    multiplexerRootDir: rootDir,
     multiplexerStartupTimeout: 15000,
     multiplexerRpcTimeout: 15000,
     multiplexerLegacyDriverDir: path.join(rootDir, "legacy"),
@@ -52,7 +52,9 @@ async function main() {
     ...extra,
   });
   const create = (networkDeviceOpt, extra) => {
-    const connector = new DebugRouterConnector(
+    const connector = createTestConnector(
+      DebugRouterConnector,
+      paths.dataDir,
       options(networkDeviceOpt, extra)
     );
     connectors.push(connector);
@@ -63,6 +65,7 @@ async function main() {
       path.join(__dirname, "fixtures/physical_manager_owner.js"),
       [],
       {
+        env: { ...process.env, DEBUG_ROUTER_MULTIPLEXER_DATA_DIR: paths.dataDir },
         stdio: ["ignore", "pipe", "pipe", "ipc"],
       }
     );

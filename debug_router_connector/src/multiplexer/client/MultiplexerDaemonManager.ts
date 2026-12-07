@@ -615,7 +615,8 @@ function createOlderDaemonInUseError(
   return new Error(
     `Multiplexer daemon protocol ${validation.daemonProtocolVersion} is older ` +
       `than current connector protocol ${validation.connectorProtocolVersion}, ` +
-      `but the daemon is still in use by a connector or WebSocket frontend`,
+      `but the daemon is still in use by a connector or WebSocket frontend. ` +
+      `Quit all older Connector processes and close any connected WebSocket frontends, then restart this Connector to resolve the issue.`,
   );
 }
 

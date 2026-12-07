@@ -46,7 +46,6 @@ import { createMultiplexerPaths } from "../multiplexer/utils/paths";
 
 const DEFAULT_DEV_SERVE_PORT = 19783;
 const DEFAULT_MULTIPLEXER_DAEMON_IDLE_TIMEOUT = 600000;
-const DESIRED_RECOVERY_RETRY_DELAY_MS = 100;
 
 /** Legacy compatibility facade; the daemon owns the actual WebSocket server. */
 class WebSocketServerCompat {
@@ -100,11 +99,12 @@ class WebSocketServerCompat {
  * | Option                     | Description                                                          |
  * | -------------------------- | -------------------------------------------------------------------- |
  * | enableDebugMode            | Replace the shared daemon on ensure and stop it on close; false.      |
- * | multiplexerRootDir         | Data root; defaults to ~/.DebugRouterConnector.                       |
- * | multiplexerDataDir         | Full data directory; overrides rootDir/multiplexer.                   |
  * | multiplexerDaemonEntry     | Alternate daemon entry JS file; defaults to the bundled entry.        |
  * | multiplexerLegacyDriverDir | Legacy ownership directory; defaults to the existing driver_dir.      |
  * | traceRecorder              | Inherited in-process PhysicalConnector injection; ignored by facade. |
+ *
+ * DEBUG_ROUTER_MULTIPLEXER_DATA_DIR sets the full directory. If unset,
+ * DEBUG_ROUTER_MULTIPLEXER_ROOT_DIR sets the root containing multiplexer/.
  *
  * Capability flags normally filter this facade's mirrors and events. Transport,
  * WebSocket, trace, and idle options configure a newly spawned shared daemon;
@@ -124,7 +124,7 @@ class WebSocketServerCompat {
  * Debug/test-only escape hatch for daemon-global configuration.
  *
  * On every daemon access that needs a new control connection, stop the daemon
- * currently using the same multiplexerDataDir and spawn a new daemon from this
+ * currently using the same multiplexer data directory and spawn a new daemon from this
  * Connector's daemon entry and daemon-global options. The replacement
  * disconnects every Connector sharing that daemon. Both normal startup and
  * replacement preserve this Connector's manualConnect and capability options;
@@ -132,7 +132,7 @@ class WebSocketServerCompat {
  * Connector force-stops the daemon and removes its endpoint/lock artifacts
  * instead of waiting for the daemon idle timeout. Close never starts or
  * reconnects a daemon, but it still cleans up a daemon and artifacts already
- * present in the selected multiplexerDataDir.
+ * present in the selected multiplexer data directory.
  *
  * For deterministic tests, prefer:
  *   manualConnect: true,
@@ -147,8 +147,6 @@ export type DebugRouterConnectorOption = PhysicalConnectorOption & {
   multiplexerDaemonIdleTimeout?: number;
   multiplexerStartupTimeout?: number;
   multiplexerRpcTimeout?: number;
-  multiplexerRootDir?: string;
-  multiplexerDataDir?: string;
   multiplexerDaemonEntry?: string;
   multiplexerLegacyDriverDir?: string;
   websocketOption?: {
@@ -195,7 +193,6 @@ export class DebugRouterConnector {
   private desiredWSServerStarted = false;
   private desiredDeviceDiscoveryStarted = false;
   private desiredWatchAllClientsStarted = false;
-  private desiredRecoveryTimer: NodeJS.Timeout | null = null;
   private unsubscribeDaemonEvents: (() => void) | undefined;
   private unsubscribeDaemonConnectionEvent: (() => void) | undefined;
 
@@ -249,15 +246,12 @@ export class DebugRouterConnector {
     this.websocketHost = websocketHost;
     if (this.enableDebugMode) {
       defaultLogger.warn(
-        "enableDebugMode is enabled; every daemon access that needs a new control connection will replace the daemon shared by this multiplexerDataDir using this Connector's local daemon entry and exact capability options, and closing this Connector will force-stop that daemon and clean its artifacts.",
+        "enableDebugMode is enabled; every daemon access that needs a new control connection will replace the daemon shared by this multiplexer data directory using this Connector's local daemon entry and exact capability options, and closing this Connector will force-stop that daemon and clean its artifacts.",
       );
     }
 
     // Configure daemon discovery and startup; connect lazily on the first RPC.
-    const paths = createMultiplexerPaths({
-      rootDir: option.multiplexerRootDir,
-      dataDir: option.multiplexerDataDir,
-    });
+    const paths = createMultiplexerPaths();
     const discovery = new MultiplexerDiscovery({
       controlEndpoint: paths.controlEndpoint,
       localProtocolVersion: MULTIPLEXER_PROTOCOL_VERSION,
@@ -296,7 +290,7 @@ export class DebugRouterConnector {
     this.unsubscribeDaemonEvents = this.daemonClient.subscribe((event) =>
       this.applyHostEvent(event),
     );
-    // On disconnect, clear stale mirrors and schedule reconnection/state recovery.
+    // On disconnect, clear stale mirrors, reconnect, and restore requested state.
     this.unsubscribeDaemonConnectionEvent = this.daemonClient.subscribeConnectionEvent(
       (event) => {
         if (event.state === "disconnected") {
@@ -309,13 +303,11 @@ export class DebugRouterConnector {
     // Legacy sender identity only; this is not a daemon-registered runtime client.
     this.driverClient = new DriverClient(1);
 
-    // Unless manual, start discovery asynchronously and retry through recovery on failure.
     if (!option.manualConnect) {
       void this.connectDevices().catch((error: Error) => {
         defaultLogger.warn(
           `Failed to auto-connect multiplexer devices: ${error.message}`,
         );
-        this.scheduleDesiredRecovery();
       });
     }
   }
@@ -350,7 +342,6 @@ export class DebugRouterConnector {
         defaultLogger.warn(
           `Failed to start multiplexer client watchers: ${error.message}`,
         );
-        this.scheduleDesiredRecovery();
       });
   }
 
@@ -452,7 +443,6 @@ export class DebugRouterConnector {
     this.unsubscribeDaemonEvents = undefined;
     this.unsubscribeDaemonConnectionEvent?.();
     this.unsubscribeDaemonConnectionEvent = undefined;
-    this.clearDesiredRecoveryTimer();
     // Debug mode explicitly stops the shared daemon and removes its artifacts.
     if (this.enableDebugMode) {
       try {
@@ -754,7 +744,6 @@ export class DebugRouterConnector {
       }
     } catch (error) {
       this.clearWebSocketClientMirrors();
-      this.scheduleDesiredRecovery();
       throw error;
     }
   }
@@ -790,37 +779,9 @@ export class DebugRouterConnector {
 
   private handleDaemonDisconnected(): void {
     this.clearDaemonMirrors();
-    this.scheduleDesiredRecovery();
-  }
-
-  private clearDesiredRecoveryTimer(): void {
-    if (this.desiredRecoveryTimer) {
-      clearTimeout(this.desiredRecoveryTimer);
-      this.desiredRecoveryTimer = null;
+    if (!this.closed) {
+      void this.restoreDesiredState();
     }
-  }
-
-  private scheduleDesiredRecovery(): void {
-    // Stop recovery after close and reuse any already scheduled retry.
-    if (this.closed) {
-      return;
-    }
-    if (this.desiredRecoveryTimer) {
-      return;
-    }
-
-    // Reconnect after a short delay and restore previously requested discovery, watchers, and WebSocket startup.
-    this.desiredRecoveryTimer = setTimeout(() => {
-      // Release the timer before recovery so a failed attempt can schedule another retry.
-      this.desiredRecoveryTimer = null;
-      void this.restoreDesiredState().catch((error: Error) => {
-        defaultLogger.warn(
-          `Failed to restore desired multiplexer state after daemon reconnect: ${error.message}`,
-        );
-        // Keep retrying at the same interval until recovery succeeds or the connector closes.
-        this.scheduleDesiredRecovery();
-      });
-    }, DESIRED_RECOVERY_RETRY_DELAY_MS);
   }
 
   private async restoreDesiredState(): Promise<void> {

@@ -2,6 +2,7 @@
 // Licensed under the Apache License Version 2.0 that can be found in the
 // LICENSE file in the root directory of this source tree.
 
+const createTestConnector = require("../../../helpers/create_test_connector");
 const assert = require("assert");
 const childProcess = require("child_process");
 const fs = require("fs");
@@ -416,7 +417,7 @@ function createContext(name, args) {
 
   return {
     createConnector() {
-      const connector = new DebugRouterConnector({
+      const connector = createTestConnector(DebugRouterConnector, paths.dataDir, {
         manualConnect: true,
         enableAndroid: false,
         enableIOS: false,
@@ -428,7 +429,6 @@ function createContext(name, args) {
           port: 0,
           roomId: `real-wifi-android-${name}`,
         },
-        multiplexerRootDir: rootDir,
         multiplexerLegacyDriverDir: legacyDriverDir,
         multiplexerDaemonEntry: fakeDaemonEntry,
         multiplexerStartupTimeout: 24000,

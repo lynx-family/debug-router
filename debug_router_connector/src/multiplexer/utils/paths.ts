@@ -28,7 +28,10 @@ export type MultiplexerPaths = {
 };
 
 export function getDefaultMultiplexerRootDir(): string {
-  return path.join(os.homedir(), DEBUG_ROUTER_CONNECTOR_DATA_DIR_NAME);
+  return (
+    process.env.DEBUG_ROUTER_MULTIPLEXER_ROOT_DIR ||
+    path.join(os.homedir(), DEBUG_ROUTER_CONNECTOR_DATA_DIR_NAME)
+  );
 }
 
 export function getMultiplexerDataDir(
@@ -36,6 +39,13 @@ export function getMultiplexerDataDir(
 ): string {
   if (options.dataDir) {
     return options.dataDir;
+  }
+
+  if (
+    options.rootDir === undefined &&
+    process.env.DEBUG_ROUTER_MULTIPLEXER_DATA_DIR
+  ) {
+    return process.env.DEBUG_ROUTER_MULTIPLEXER_DATA_DIR;
   }
 
   return path.join(
@@ -76,7 +86,7 @@ export function createMultiplexerPaths(
   options: MultiplexerPathOptions = {},
 ): MultiplexerPaths {
   const rootDir = options.rootDir ?? getDefaultMultiplexerRootDir();
-  const dataDir = getMultiplexerDataDir({ ...options, rootDir });
+  const dataDir = getMultiplexerDataDir(options);
 
   return {
     rootDir,

@@ -108,10 +108,10 @@ describe("MultiplexerDaemonClient", function () {
     return { manager };
   }
 
-  it("stops after three attempts when ensuring the daemon keeps returning false", async function () {
+  it("stops after five attempts when ensuring the daemon keeps returning false", async function () {
     await start({ ensureDaemon: async () => false });
     await assert.rejects(client.call("startWSServer", {}), /after multiple attempts/);
-    assert.strictEqual(ensureCalls, 3);
+    assert.strictEqual(ensureCalls, 5);
     assert.strictEqual(client.status, "disconnected");
     assert.strictEqual(client.connectPromise, null);
     assert.strictEqual(client.controlTransport, null);
@@ -362,7 +362,7 @@ describe("MultiplexerDaemonClient", function () {
     };
     try {
       await assert.rejects(client.connect(), /after multiple attempts/);
-      assert.strictEqual(ensureCalls, 3);
+      assert.strictEqual(ensureCalls, 5);
       assert.strictEqual(client.status, "disconnected");
       assert.strictEqual(client.connectPromise, null);
       assert.strictEqual(client.controlTransport, null);
@@ -550,7 +550,7 @@ describe("MultiplexerDaemonClient", function () {
             )
           )
         );
-        const attempts = 3;
+        const attempts = 5;
         assert.strictEqual(registerCount, attempts);
         assert.strictEqual(client.status, "disconnected");
         assert.strictEqual(client.connectPromise, null);

@@ -2,6 +2,7 @@
 // Licensed under the Apache License Version 2.0 that can be found in the
 // LICENSE file in the root directory of this source tree.
 
+const createTestConnector = require("../../../helpers/create_test_connector");
 const assert = require("assert");
 const fs = require("fs");
 const net = require("net");
@@ -172,7 +173,7 @@ function createIntegrationContext(name, option = {}) {
       return client;
     },
     createConnector(extra = {}) {
-      const connector = new DebugRouterConnector({
+      const connector = createTestConnector(DebugRouterConnector, paths.dataDir, {
         manualConnect: true,
         enableDebugMode: extra.enableDebugMode ?? false,
         enableAndroid: extra.enableAndroid ?? true,
@@ -182,7 +183,6 @@ function createIntegrationContext(name, option = {}) {
         enableNetworkDevice: extra.enableNetworkDevice ?? false,
         enableWebSocket: extra.enableWebSocket ?? option.enableWebSocket,
         websocketOption: extra.websocketOption ?? option.websocketOption,
-        multiplexerRootDir: rootDir,
         multiplexerLegacyDriverDir: legacyDriverDir,
         multiplexerDaemonEntry: fakeDaemonEntry,
         multiplexerStartupTimeout:

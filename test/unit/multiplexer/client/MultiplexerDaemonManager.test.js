@@ -464,7 +464,7 @@ describe("MultiplexerDaemonManager", function () {
 
     await assert.rejects(
       () => manager.ensureDaemon(),
-      /daemon is still in use by a connector or WebSocket frontend/
+      /daemon is still in use by a connector or WebSocket frontend\. Quit all older Connector processes and close any connected WebSocket frontends, then restart this Connector to resolve the issue\.$/
     );
     assert.strictEqual(discovery.calls, 1);
     assert.deepStrictEqual(spawnCalls, []);

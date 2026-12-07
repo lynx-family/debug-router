@@ -8,6 +8,7 @@
 // DebugRouter SDK TCP service, not ADB. The example must support the E2E App/CDP
 // Ping handlers and CDP notification; the default example session ID is 1.
 // Reports and traces are written outside the checkout under the OS temp dir.
+const createTestConnector = require("../../helpers/create_test_connector");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -168,7 +169,7 @@ function hasMarker(value, marker) {
   );
 }
 function createConnector() {
-  const connector = new DebugRouterConnector({
+  const connector = createTestConnector(DebugRouterConnector, paths.dataDir, {
     connectionTrace: { enabled: true, output: tracePath },
     manualConnect: true,
     enableAndroid: false,
@@ -177,7 +178,6 @@ function createConnector() {
     enableDesktop: false,
     enableNetworkDevice: true,
     enableWebSocket: false,
-    multiplexerRootDir: rootDir,
     multiplexerLegacyDriverDir: path.join(rootDir, "legacy"),
     multiplexerDaemonIdleTimeout: 1000,
     multiplexerStartupTimeout: 10000,
