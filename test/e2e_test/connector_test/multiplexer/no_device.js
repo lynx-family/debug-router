@@ -1,3 +1,4 @@
+const createTestConnector = require("../../../helpers/create_test_connector");
 const assert = require("assert");
 const fs = require("fs");
 const os = require("os");
@@ -68,7 +69,7 @@ function createContext(name, state, option = {}) {
     legacyOwnerPath,
     paths,
     createConnector(extra = {}) {
-      const connector = new DebugRouterConnector({
+      const connector = createTestConnector(DebugRouterConnector, paths.dataDir, {
         manualConnect: true,
         enableWebSocket: extra.enableWebSocket ?? false,
         enableAndroid: true,
@@ -77,7 +78,6 @@ function createContext(name, state, option = {}) {
         enableDesktop: false,
         enableNetworkDevice: false,
         websocketOption: extra.websocketOption,
-        multiplexerRootDir: rootDir,
         multiplexerLegacyDriverDir: legacyDriverDir,
         multiplexerDaemonEntry: fakeDaemonEntry,
         multiplexerStartupTimeout: extra.startupTimeout ?? 9000,

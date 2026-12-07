@@ -16,15 +16,48 @@ const {
 } = require("../../../../debug_router_connector/dist/cjs/src/multiplexer/utils/paths");
 
 describe("multiplexer paths", function () {
-  it("uses the connector data directory as default root", function () {
-    assert.strictEqual(
-      getDefaultMultiplexerRootDir(),
-      path.join(os.homedir(), ".DebugRouterConnector")
-    );
-    assert.strictEqual(
-      getMultiplexerDataDir(),
-      path.join(os.homedir(), ".DebugRouterConnector", "multiplexer")
-    );
+  it("prefers explicit directory options, then environment data and root directories", function () {
+    const savedRoot = process.env.DEBUG_ROUTER_MULTIPLEXER_ROOT_DIR;
+    const savedData = process.env.DEBUG_ROUTER_MULTIPLEXER_DATA_DIR;
+    try {
+      delete process.env.DEBUG_ROUTER_MULTIPLEXER_ROOT_DIR;
+      delete process.env.DEBUG_ROUTER_MULTIPLEXER_DATA_DIR;
+      assert.strictEqual(
+        getDefaultMultiplexerRootDir(),
+        path.join(os.homedir(), ".DebugRouterConnector")
+      );
+      assert.strictEqual(
+        getMultiplexerDataDir(),
+        path.join(os.homedir(), ".DebugRouterConnector", "multiplexer")
+      );
+
+      const root = path.join(os.tmpdir(), "env-root");
+      const data = path.join(os.tmpdir(), "env-data");
+      process.env.DEBUG_ROUTER_MULTIPLEXER_ROOT_DIR = root;
+      assert.strictEqual(
+        createMultiplexerPaths().dataDir,
+        path.join(root, "multiplexer")
+      );
+      process.env.DEBUG_ROUTER_MULTIPLEXER_DATA_DIR = data;
+      assert.strictEqual(createMultiplexerPaths().dataDir, data);
+      const rootDir = path.join(os.tmpdir(), "explicit-root");
+      assert.strictEqual(
+        createMultiplexerPaths({ rootDir }).dataDir,
+        path.join(rootDir, "multiplexer")
+      );
+      const dataDir = path.join(os.tmpdir(), "explicit-data");
+      assert.strictEqual(
+        createMultiplexerPaths({ rootDir, dataDir }).dataDir,
+        dataDir
+      );
+    } finally {
+      if (savedRoot === undefined)
+        delete process.env.DEBUG_ROUTER_MULTIPLEXER_ROOT_DIR;
+      else process.env.DEBUG_ROUTER_MULTIPLEXER_ROOT_DIR = savedRoot;
+      if (savedData === undefined)
+        delete process.env.DEBUG_ROUTER_MULTIPLEXER_DATA_DIR;
+      else process.env.DEBUG_ROUTER_MULTIPLEXER_DATA_DIR = savedData;
+    }
   });
 
   it("creates a fixed Unix endpoint, spawn lock, and daemon process name", function () {

@@ -2,6 +2,7 @@
 // Licensed under the Apache License Version 2.0 that can be found in the
 // LICENSE file in the root directory of this source tree.
 
+const createTestConnector = require("../../../helpers/create_test_connector");
 const assert = require("assert");
 const path = require("path");
 const {
@@ -323,15 +324,14 @@ describe("DebugRouterConnector multiplexer facade", function () {
   it("constructs discovery, manager, and daemon client with explicit multiplexer options", function () {
     const { DebugRouterConnector, state, restore } = loadConnectorWithFakes();
     try {
-      const connector = new DebugRouterConnector({
+      const connector = createTestConnector(DebugRouterConnector, "/tmp/mux-data", {
         manualConnect: true,
         enableWebSocket: false,
         websocketOption: {
           port: 7777,
           roomId: "room-1",
         },
-        multiplexerRootDir: "/tmp/mux-root",
-        multiplexerDataDir: "/tmp/mux-data",
+
         multiplexerDaemonEntry: "/tmp/entry.js",
         multiplexerLegacyDriverDir: "/tmp/legacy-driver",
         multiplexerStartupTimeout: 333,
@@ -615,34 +615,39 @@ describe("DebugRouterConnector multiplexer facade", function () {
     }
   });
 
-  it("logs auto-connect failures and keeps them in the desired recovery path", async function () {
-    const { DebugRouterConnector, restore } = loadConnectorWithFakes({
-      rejectMethods: ["connectDevices"],
-    });
-    const warnings = [];
-    defaultLogger.setOutput((level, ...messages) => {
-      if (level === "warn") {
-        warnings.push(messages.join(" "));
-      }
-    });
-
-    const connector = new DebugRouterConnector({
-      manualConnect: false,
-    });
-    try {
-      await nextTick();
-
-      assert.strictEqual(
-        warnings.some((message) =>
-          message.includes("Failed to auto-connect multiplexer devices")
-        ),
-        true
-      );
-      assert.notStrictEqual(connector.desiredRecoveryTimer, null);
-    } finally {
-      await connector.close();
-      restore();
-    }
+  it("logs auto-connect failures once and surfaces disconnect recovery failures", function () {
+    // Isolate unhandled rejections from the test runner's process.
+    const result = require("child_process").spawnSync(process.execPath, ["-e", `
+      const assert = require("assert");
+      const { DebugRouterConnector } = require(${JSON.stringify(connectorPath)});
+      const { MultiplexerDaemonManager } = require(${JSON.stringify(daemonManagerPath)});
+      const error = Object.assign(new Error("lock creation denied"), { code: "EPERM" });
+      let attempts = 0;
+      MultiplexerDaemonManager.prototype.ensureDaemon = async () => {
+        attempts++;
+        throw error;
+      };
+      const failures = [];
+      process.on("unhandledRejection", reason => failures.push(reason));
+      new DebugRouterConnector({ manualConnect: false });
+      const connector = new DebugRouterConnector({ manualConnect: true });
+      connector.handleDaemonDisconnected();
+      const sender = new DebugRouterConnector({ manualConnect: true, enableWebSocket: true });
+      sender.wss = {};
+      sender.daemonClient.call = async () => { throw error; };
+      sender.startWatchAllClients();
+      sender.sendMessageToWeb("web");
+      sender.sendMessageToApp(1, "app");
+      process.once("beforeExit", () => {
+        assert.strictEqual(attempts, 2);
+        assert.strictEqual(failures.length, 1);
+        assert.ok(failures.every(reason => reason === error));
+      });
+    `], { encoding: "utf8", timeout: 5000 });
+    assert.ifError(result.error);
+    assert.strictEqual(result.status, 0, result.stderr);
+    const output = result.stdout + result.stderr;
+    assert.strictEqual(output.split("Failed to auto-connect multiplexer devices: lock creation denied").length - 1, 1);
   });
 
   it("keeps device capability options local to each Connector", function () {
@@ -1431,7 +1436,7 @@ describe("DebugRouterConnector multiplexer facade", function () {
         "ws://192.168.1.23:19783/mdevices/page/android"
       );
       connector.handleDaemonDisconnected();
-      await connector.restoreDesiredState();
+      await nextTick();
       assert.deepStrictEqual(
         state.clients[0].calls.filter((call) => call.method === "startWSServer"),
         [
@@ -1506,7 +1511,6 @@ describe("DebugRouterConnector multiplexer facade", function () {
         );
         if (fails) {
           assert.strictEqual(connector.wss, null);
-          assert.notStrictEqual(connector.desiredRecoveryTimer, null);
         } else {
           assert.strictEqual(connector.wssPort, 8888);
         }
@@ -1642,32 +1646,14 @@ describe("DebugRouterConnector multiplexer facade", function () {
     }
   });
 
-  it("schedules desired recovery with a fixed 100ms delay", function () {
-    const { DebugRouterConnector, restore } = loadConnectorWithFakes();
-    const originalSetTimeout = global.setTimeout;
-    const originalClearTimeout = global.clearTimeout;
-    const delays = [];
+  it("starts recovery immediately on disconnect", async function () {
+    const { DebugRouterConnector, state, restore } = loadConnectorWithFakes();
     try {
-      global.setTimeout = (callback, delay) => {
-        delays.push(delay);
-        return {
-          callback,
-        };
-      };
-      global.clearTimeout = () => {};
-      const connector = new DebugRouterConnector({
-        manualConnect: true,
-        enableWebSocket: true,
-      });
-      connector.desiredWSServerStarted = true;
-
-      connector.scheduleDesiredRecovery();
-      connector.scheduleDesiredRecovery();
-
-      assert.deepStrictEqual(delays, [100]);
+      const connector = new DebugRouterConnector({ manualConnect: true });
+      state.clients[0].emitConnectionEvent({ state: "disconnected" });
+      assert.strictEqual(state.connectCalls, 1);
+      await connector.close();
     } finally {
-      global.setTimeout = originalSetTimeout;
-      global.clearTimeout = originalClearTimeout;
       restore();
     }
   });
@@ -1891,9 +1877,9 @@ describe("DebugRouterConnector multiplexer facade", function () {
     }
   });
 
-  it("handles fire-and-forget RPC rejections without throwing", async function () {
+  it("returns undefined while dispatching watcher and message RPCs", async function () {
     const { DebugRouterConnector, state, restore } = loadConnectorWithFakes({
-      rejectMethods: ["sendMessageWithoutReply"],
+      rejectMethods: ["startAllDeviceClientWatchers", "sendMessageWithoutReply"],
       results: [
         [
           "startWSServer",
@@ -1905,6 +1891,9 @@ describe("DebugRouterConnector multiplexer facade", function () {
         ],
       ],
     });
+    const warnings = [];
+    const originalWarn = defaultLogger.warn;
+    defaultLogger.warn = (message) => warnings.push(message);
     try {
       const connector = new DebugRouterConnector({
         manualConnect: true,
@@ -1914,13 +1903,20 @@ describe("DebugRouterConnector multiplexer facade", function () {
       connector.setMultiOpenCallback(() => {});
       connector.disableAllClients();
       connector.addDeviceManager({});
-      connector.startWatchAllClients();
-      connector.startWatchAllClients(false);
+      warnings.length = 0;
+      assert.strictEqual(connector.startWatchAllClients(), undefined);
+      assert.strictEqual(connector.startWatchAllClients(false), undefined);
       await connector.startWSServer();
-      connector.sendMessageToWeb("web");
-      connector.sendMessageToApp(1, "app");
-      await delay(0);
+      assert.strictEqual(connector.sendMessageToWeb("web"), undefined);
+      assert.strictEqual(connector.sendMessageToApp(1, "app"), undefined);
 
+      await nextTick();
+      assert.deepStrictEqual(warnings, [
+        "Failed to start multiplexer client watchers: startAllDeviceClientWatchers rejected",
+        "Failed to start multiplexer client watchers: startAllDeviceClientWatchers rejected",
+        "Failed to send multiplexer message to web: sendMessageWithoutReply rejected",
+        "Failed to send multiplexer message to app: sendMessageWithoutReply rejected",
+      ]);
       assert.deepStrictEqual(state.clients[0].calls, [
         {
           method: "startAllDeviceClientWatchers",
@@ -1953,6 +1949,7 @@ describe("DebugRouterConnector multiplexer facade", function () {
       ]);
       await connector.close();
     } finally {
+      defaultLogger.warn = originalWarn;
       restore();
     }
   });

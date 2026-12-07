@@ -166,7 +166,7 @@ Default directory:
     owner.json
 ```
 
-`multiplexerRootDir` or `multiplexerDataDir` can override the path, mainly for tests, isolated runs, or special packaging scenarios.
+At construction, the Connector reads `DEBUG_ROUTER_MULTIPLEXER_DATA_DIR` (full directory), then `DEBUG_ROUTER_MULTIPLEXER_ROOT_DIR` (root containing `multiplexer/`), then uses the default.
 
 The control endpoint is derived directly from the data directory. Unix-like platforms use `<dataDir>/control.sock`; Windows uses `\\.\pipe\<dataDir>` without hashing or path normalization. Custom Windows data directories are a debug/embedding responsibility and must already be valid for the intended named-pipe environment.
 
@@ -197,7 +197,7 @@ Current public facade behavior:
 - `disableAllClients()` and `addDeviceManager()` no longer operate on physical objects in the Multiplexer-only facade; they only log warnings.
 - In the normal path, `close()` only closes the current Connector's control socket, removes subscriptions, and clears its WebSocket-server mirror. It does not directly close the shared daemon; daemon shutdown is controlled by idle timeout or shutdown/replacement flow. `enableDebugMode` is a debug/test-only exception: every `ensureDaemon()` replaces the current daemon, and closing such a Connector force-stops the daemon and cleans its artifacts.
 
-When the daemon control socket disconnects, the facade clears local mirrors, rejects pending RPCs, and schedules desired-state recovery after 100 ms: reconnect the daemon, restore device discovery, restore `startAllDeviceClientWatchers()`, and restore a previously requested WebSocket server.
+When the daemon control socket disconnects, the facade clears local mirrors, rejects pending RPCs, and immediately starts desired-state recovery: reconnect the daemon, restore device discovery, restore `startAllDeviceClientWatchers()`, and restore a previously requested WebSocket server.
 
 ### Physical manager shutdown
 
@@ -538,7 +538,7 @@ Local mirror synchronization rules:
 2. Diff the snapshot against the local Maps and emit compatibility connection events for additions.
 3. Remove absent runtimes and WebSocket clients before absent devices, emitting compatibility disconnection events in dependency order.
 4. On `client-message`, map `source` to the corresponding compatibility message surface.
-5. When the daemon control socket disconnects, clear device, USB client, and cached WebSocket client mirrors, then schedule desired-state recovery.
+5. When the daemon control socket disconnects, clear device, USB client, and cached WebSocket client mirrors, then start desired-state recovery immediately.
 
 ## 10. WebSocket Frontend Path
 
@@ -550,7 +550,7 @@ Local mirror synchronization rules:
 2. Use `websocketOption.host` as the advertised IPv4 address or hostname when supplied. Callers without an override share an in-flight `InternalIpDetector.detectInternalIPv4()` lookup, which selects the OS-routed IPv4 address with an interface fallback. If the lookup fails, Host returns the last successfully detected IPv4 address or propagates the error if no lookup has succeeded. The next automatic request probes the current network again. The shared listener keeps its port and room.
 3. Create `WebSocketController` and listen on `/mdevices/page/android`. Each caller receives its own advertised host with the shared listener's port and room.
 
-The Connector facade forwards each enabled `startWSServer()` call to Host. Its existing desired-start state allows snapshots arriving before the RPC response to be exposed locally; startup idempotency and requester tracking belong to Host. Failed startup RPCs clear local WebSocket client mirrors and schedule recovery.
+The Connector facade forwards each enabled `startWSServer()` call to Host. Its existing desired-start state allows snapshots arriving before the RPC response to be exposed locally; startup idempotency and requester tracking belong to Host. Failed startup RPCs clear local WebSocket client mirrors and reject the caller’s promise.
 
 The facade sends the optional `websocketHost` field at registration and repeats it on reconnect. Host associates it with the control connection and uses it when handling the empty `startWSServer` request. Older v2 daemons ignore this registration field and perform their normal address detection. The facade uses the configured host with the returned port and room.
 
@@ -825,7 +825,7 @@ Later `connectDevices()`, `startAllDeviceClientWatchers()`, and desired-state re
 
 ### 13.1 Daemon Crash or Control Socket Disconnect
 
-After daemon crash, the connector's control socket closes. `MultiplexerDaemonClient.closeSocket()` rejects pending RPCs and emits a disconnected connection event. `DebugRouterConnector` receives the event, clears local mirrors, then schedules desired-state recovery.
+After daemon crash, the connector's control socket closes. `MultiplexerDaemonClient.closeSocket()` rejects pending RPCs and emits a disconnected connection event. `DebugRouterConnector` receives the event, clears local mirrors, then starts desired-state recovery.
 
 Recovery flow:
 
@@ -833,6 +833,8 @@ Recovery flow:
 2. If device discovery was previously requested, run `connectDevices(-1, null, isAutoListenClients)` again.
 3. If `startAllDeviceClientWatchers()` was previously requested, start all runtime watchers again.
 4. If the WebSocket server was previously started, run `startWSServer()` again.
+
+Each disconnect triggers one recovery attempt, using the normal connection retry budget. Automatic startup logs its final failure as a warning. Background recovery surfaces its final failure as an unhandled promise rejection. A failure alone does not schedule another recovery attempt.
 
 State recovery converges on daemon snapshot. Even if an earlier control message or snapshot was lost, the full snapshot after reconnect overwrites local mirrors and realigns state.
 
@@ -881,8 +883,6 @@ Current Multiplexer-related `DebugRouterConnectorOption` fields:
 | `multiplexerDaemonIdleTimeout` | Daemon idle shutdown timeout. Facade default is 600000 ms.                                           |
 | `multiplexerStartupTimeout`    | Timeout for waiting for daemon readiness. Default is 5000 ms.                                        |
 | `multiplexerRpcTimeout`        | Default control RPC timeout. Default is 5000 ms.                                                     |
-| `multiplexerRootDir`           | Multiplexer root directory. Default is `~/.DebugRouterConnector`.                                    |
-| `multiplexerDataDir`           | Multiplexer data directory. Takes precedence over root dir.                                          |
 | `multiplexerDaemonEntry`       | Daemon entry js path, used by tests or special packaging scenarios.                                  |
 | `multiplexerLegacyDriverDir`   | Directory containing the legacy `LatestDriverProcess`.                                               |
 | `enableWebSocket`              | Enables WebSocket exposure for this facade; daemon startup behavior is shared.                       |
