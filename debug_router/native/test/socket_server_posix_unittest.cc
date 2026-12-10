@@ -12,14 +12,17 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <future>
+#include <tuple>
+#include <vector>
 
 #include "debug_router/native/base/socket_guard.h"
 #include "debug_router/native/core/debug_router_core.h"
-#include "debug_router/native/socket/count_down_latch.h"
 #include "debug_router/native/socket/usb_client.h"
+#include "debug_router/native/test/loopback_tcp_client.h"
 #include "debug_router/native/thread/debug_router_executor.h"
 #include "gtest/gtest.h"
 
@@ -44,21 +47,10 @@ class SocketServerPosixTestPeer {
     server.Start(SocketFd(server));
   }
 
-  static void SetTemporaryClient(SocketServerPosix &server,
-                                 std::shared_ptr<UsbClient> client) {
+  static std::vector<std::shared_ptr<UsbClient>> PendingClients(
+      SocketServerPosix &server) {
     std::lock_guard<std::mutex> lock(server.client_lock_);
-    server.temp_usb_client_ = std::move(client);
-  }
-
-  static void SetCurrentClient(SocketServerPosix &server,
-                               std::shared_ptr<UsbClient> client) {
-    std::lock_guard<std::mutex> lock(server.client_lock_);
-    server.usb_client_ = std::move(client);
-  }
-
-  static void SubmitClientWork(const std::shared_ptr<UsbClient> &client,
-                               std::function<void()> task) {
-    client->SubmitWorkForTest(std::move(task));
+    return {server.pending_clients_.begin(), server.pending_clients_.end()};
   }
 
   static void SubmitCleanupWork(SocketServerPosix &server,
@@ -80,27 +72,7 @@ class NoopListener final : public SocketServerConnectionListener {
                  const std::string &) override {}
 };
 
-class StopServerOnExit {
- public:
-  explicit StopServerOnExit(std::shared_ptr<SocketServerPosix> server)
-      : server_(std::move(server)) {}
-  ~StopServerOnExit() { server_->StopServer(); }
-
- private:
-  std::shared_ptr<SocketServerPosix> server_;
-};
-
-class CountDownOnExit {
- public:
-  explicit CountDownOnExit(std::shared_ptr<CountDownLatch> latch)
-      : latch_(std::move(latch)) {}
-  ~CountDownOnExit() { latch_->CountDown(); }
-
- private:
-  std::shared_ptr<CountDownLatch> latch_;
-};
-
-int CreateLoopbackListener(uint16_t &port, uint16_t requested_port = 0) {
+int CreateListener(uint16_t &port, uint16_t requested_port = 0) {
   const int socket_fd = socket(AF_INET, SOCK_STREAM, 0);
   if (socket_fd < 0) {
     return -1;
@@ -109,10 +81,12 @@ int CreateLoopbackListener(uint16_t &port, uint16_t requested_port = 0) {
   sockaddr_in address{};
   address.sin_family = AF_INET;
   address.sin_port = htons(requested_port);
-  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  // Match the server address: Darwin allows a reused wildcard socket to
+  // coexist with a loopback listener on the same port.
+  address.sin_addr.s_addr = htonl(INADDR_ANY);
   if (bind(socket_fd, reinterpret_cast<sockaddr *>(&address),
            sizeof(address)) != 0 ||
-      listen(socket_fd, 1) != 0) {
+      listen(socket_fd, 8) != 0) {
     close(socket_fd);
     return -1;
   }
@@ -124,24 +98,6 @@ int CreateLoopbackListener(uint16_t &port, uint16_t requested_port = 0) {
     return -1;
   }
   port = ntohs(address.sin_port);
-  return socket_fd;
-}
-
-int ConnectToPort(uint16_t port) {
-  const int socket_fd = socket(AF_INET, SOCK_STREAM, 0);
-  if (socket_fd < 0) {
-    return -1;
-  }
-
-  sockaddr_in address{};
-  address.sin_family = AF_INET;
-  address.sin_port = htons(port);
-  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (connect(socket_fd, reinterpret_cast<sockaddr *>(&address),
-              sizeof(address)) != 0) {
-    close(socket_fd);
-    return -1;
-  }
   return socket_fd;
 }
 
@@ -167,7 +123,7 @@ class ScopedSocketEnvironment {
   std::string value_;
 };
 
-class SocketServerEnvironmentTest : public testing::Test {
+class SocketServerEnvironmentTest : public ::testing::Test {
  protected:
   static void SetUpTestSuite() { core::DebugRouterCore::GetInstance(); }
 
@@ -186,7 +142,7 @@ class SocketServerEnvironmentTest : public testing::Test {
 
 TEST_F(SocketServerEnvironmentTest, KeepsDefaultPortRetry) {
   uint16_t occupied_port = 0;
-  base::SocketGuard occupied(CreateLoopbackListener(occupied_port, kStartPort));
+  base::SocketGuard occupied(CreateListener(occupied_port, kStartPort));
   if (occupied.Get() < 0) {
     GTEST_SKIP() << "Default port is unavailable";
   }
@@ -197,15 +153,15 @@ TEST_F(SocketServerEnvironmentTest, KeepsDefaultPortRetry) {
 
 TEST_F(SocketServerEnvironmentTest, UsesExactConfiguredPort) {
   uint16_t port = 0;
-  base::SocketGuard occupied(CreateLoopbackListener(port));
+  base::SocketGuard occupied(CreateListener(port));
   ASSERT_GE(occupied.Get(), 0);
   ASSERT_EQ(setenv("LYNX_DEBUG_ROUTER_PORT", std::to_string(port).c_str(), 1),
             0);
   EXPECT_EQ(InitSocket(), kInvalidPort);
   occupied.Reset();
   ASSERT_EQ(InitSocket(), port);
-  base::SocketGuard client(ConnectToPort(port));
-  EXPECT_GE(client.Get(), 0);
+  test::LoopbackTcpClient client(port);
+  EXPECT_TRUE(client.IsValid());
 }
 
 TEST_F(SocketServerEnvironmentTest, RejectsInvalidPorts) {
@@ -218,105 +174,316 @@ TEST_F(SocketServerEnvironmentTest, RejectsInvalidPorts) {
   }
 }
 
-TEST(SocketServerPosixTestSuite, DisconnectAllClientsKeepsListening) {
+void RunOnExecutor(std::function<void()> task) {
+  auto work = std::make_shared<std::packaged_task<void()>>(std::move(task));
+  auto done = work->get_future();
+  thread::DebugRouterExecutor::GetInstance().Post([work] { (*work)(); });
+  ASSERT_EQ(done.wait_for(3s), std::future_status::ready);
+  done.get();
+}
+
+class RecordingListener final : public SocketServerConnectionListener {
+ public:
+  void OnInit(int32_t, const std::string &) override {}
+  void OnStatusChanged(const std::shared_ptr<UsbClient> &client,
+                       ConnectionStatus status, int32_t code,
+                       const std::string &reason) override {
+    std::lock_guard<std::mutex> lock(mutex);
+    statuses.emplace_back(client, status, code, reason);
+    condition.notify_all();
+  }
+  void OnMessage(const std::shared_ptr<UsbClient> &client,
+                 const std::string &message) override {
+    std::lock_guard<std::mutex> lock(mutex);
+    messages.emplace_back(client, message);
+    condition.notify_all();
+  }
+
+  bool Wait(size_t opens, size_t received = 0, size_t terminations = 0) {
+    std::unique_lock<std::mutex> lock(mutex);
+    return condition.wait_for(lock, 3s, [&] {
+      size_t connected = 0;
+      for (const auto &event : statuses) {
+        connected += std::get<1>(event) == kConnected;
+      }
+      return connected >= opens &&
+             statuses.size() - connected >= terminations &&
+             messages.size() >= received;
+    });
+  }
+
+  size_t Count(const std::shared_ptr<UsbClient> &client,
+               ConnectionStatus status) {
+    std::lock_guard<std::mutex> lock(mutex);
+    return std::count_if(
+        statuses.begin(), statuses.end(), [&](const auto &event) {
+          return std::get<0>(event) == client && std::get<1>(event) == status;
+        });
+  }
+
+  void ExpectTerminationReason(const std::string &reason) {
+    std::lock_guard<std::mutex> lock(mutex);
+    for (const auto &event : statuses) {
+      if (std::get<1>(event) != kConnected) {
+        EXPECT_EQ(std::get<1>(event), kDisconnected);
+        EXPECT_EQ(std::get<2>(event), -1);
+        EXPECT_EQ(std::get<3>(event), reason);
+      }
+    }
+  }
+
+  std::shared_ptr<UsbClient> Source(const std::string &message) {
+    std::lock_guard<std::mutex> lock(mutex);
+    for (const auto &entry : messages) {
+      if (entry.second == message) {
+        return entry.first;
+      }
+    }
+    return nullptr;
+  }
+
+  std::vector<std::tuple<std::shared_ptr<UsbClient>, ConnectionStatus, int32_t,
+                         std::string>>
+      statuses;
+  std::vector<std::pair<std::shared_ptr<UsbClient>, std::string>> messages;
+  std::mutex mutex;
+  std::condition_variable condition;
+};
+
+class SocketServerPosixTestSuite : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    core::DebugRouterCore::GetInstance();
+    int fd = CreateListener(port_);
+    ASSERT_GE(fd, 0);
+    SocketServerPosixTestPeer::AdoptListeningSocket(*server_, fd);
+  }
+
+  void TearDown() override {
+    server_->StopServer();
+    Drain();
+  }
+
+  void Accept() { SocketServerPosixTestPeer::AcceptOnce(*server_); }
+
+  void Drain() {
+    RunOnExecutor([] {});
+    auto work = std::make_shared<std::promise<void>>();
+    auto done = work->get_future();
+    SocketServerPosixTestPeer::SubmitCleanupWork(*server_,
+                                                 [work] { work->set_value(); });
+    ASSERT_EQ(done.wait_for(3s), std::future_status::ready);
+    RunOnExecutor([] {});
+  }
+
+  std::shared_ptr<UsbClient> Open(test::LoopbackTcpClient &peer,
+                                  const std::string &message, size_t total) {
+    EXPECT_TRUE(peer.IsValid());
+    Accept();
+    EXPECT_TRUE(peer.Send(message));
+    EXPECT_TRUE(listener_->Wait(total, total));
+    return listener_->Source(message);
+  }
+
+  uint16_t port_ = 0;
+  std::shared_ptr<RecordingListener> listener_ =
+      std::make_shared<RecordingListener>();
+  std::shared_ptr<SocketServerPosix> server_ =
+      std::make_shared<SocketServerPosix>(listener_);
+};
+
+TEST_F(SocketServerPosixTestSuite, ConcurrentClientsRouteIndependently) {
+  auto connect = [this] {
+    return std::make_unique<test::LoopbackTcpClient>(port_);
+  };
+  auto connecting_a = std::async(std::launch::async, connect);
+  auto connecting_b = std::async(std::launch::async, connect);
+  auto a = connecting_a.get();
+  auto b = connecting_b.get();
+  ASSERT_TRUE(a->IsValid());
+  ASSERT_TRUE(b->IsValid());
+  Accept();
+  Accept();
+  ASSERT_EQ(SocketServerPosixTestPeer::PendingClients(*server_).size(), 2u);
+  ASSERT_TRUE(a->Send("first"));
+  ASSERT_TRUE(b->Send("second"));
+  ASSERT_TRUE(listener_->Wait(2, 2));
+  auto first = listener_->Source("first");
+  auto second = listener_->Source("second");
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  EXPECT_NE(first, second);
+  server_->HandleOnOpenStatus(first, 0, "duplicate open");
+  Drain();
+  EXPECT_EQ(listener_->Count(first, kConnected), 1u);
+  EXPECT_TRUE(server_->Send(first, "reply a"));
+  EXPECT_TRUE(server_->Send(second, "reply b"));
+  std::string message;
+  ASSERT_TRUE(a->Read(message));
+  EXPECT_EQ(message, "reply a");
+  ASSERT_TRUE(b->Read(message));
+  EXPECT_EQ(message, "reply b");
+
+  a->Close();
+  ASSERT_TRUE(listener_->Wait(2, 2, 1));
+  Drain();
+  EXPECT_EQ(listener_->Count(first, kDisconnected), 1u);
+  EXPECT_EQ(listener_->Count(second, kDisconnected), 0u);
+  EXPECT_FALSE(server_->Send(first, "stale"));
+  EXPECT_TRUE(server_->Send(second, "still active"));
+  ASSERT_TRUE(b->Read(message));
+  EXPECT_EQ(message, "still active");
+  EXPECT_TRUE(b->Send("b survives"));
+  ASSERT_TRUE(listener_->Wait(2, 3, 1));
+  EXPECT_EQ(listener_->Source("b survives"), second);
+}
+
+TEST_F(SocketServerPosixTestSuite,
+       LateCloseAndErrorOnlyTerminateTheirSourceOnce) {
+  test::LoopbackTcpClient a(port_), b(port_);
+  auto first = Open(a, "first", 1);
+  auto second = Open(b, "second", 2);
+  test::LoopbackTcpClient pending_peer(port_);
+  ASSERT_TRUE(pending_peer.IsValid());
+  Accept();
+  auto pending = SocketServerPosixTestPeer::PendingClients(*server_);
+  ASSERT_EQ(pending.size(), 1u);
+  server_->HandleOnTerminationStatus(first, kDisconnected, 0, "late close");
+  server_->HandleOnTerminationStatus(first, kError, 32, "late error");
+  Drain();
+  EXPECT_EQ(listener_->Count(first, kDisconnected), 1u);
+  EXPECT_EQ(listener_->Count(first, kError), 0u);
+  EXPECT_EQ(listener_->Count(second, kDisconnected), 0u);
+  EXPECT_TRUE(server_->Send(second, "survivor"));
+  std::string message;
+  ASSERT_TRUE(b.Read(message));
+  EXPECT_EQ(message, "survivor");
+
+  server_->HandleOnTerminationStatus(second, kError, 32, "broken pipe");
+  server_->HandleOnTerminationStatus(second, kDisconnected, 0, "late close");
+  server_->HandleOnTerminationStatus(pending.front(), kError, 32,
+                                     "before open");
+  Drain();
+  EXPECT_EQ(listener_->Count(second, kError), 1u);
+  EXPECT_EQ(listener_->Count(second, kDisconnected), 0u);
+  EXPECT_EQ(listener_->Count(pending.front(), kError), 0u);
+  EXPECT_EQ(listener_->Count(pending.front(), kDisconnected), 0u);
+  EXPECT_TRUE(pending_peer.WaitForClose());
+}
+
+TEST_F(SocketServerPosixTestSuite,
+       DisconnectAllNotifiesActiveAndKeepsListening) {
+  test::LoopbackTcpClient a(port_), b(port_), pending(port_);
+  auto first = Open(a, "first", 1);
+  auto second = Open(b, "second", 2);
+  Accept();
+  const auto pending_clients =
+      SocketServerPosixTestPeer::PendingClients(*server_);
+  ASSERT_EQ(pending_clients.size(), 1u);
+  const int fd = SocketServerPosixTestPeer::SocketFd(*server_);
+  server_->DisconnectAllClients();
+  server_->DisconnectAllClients();
+  Drain();
+  EXPECT_TRUE(a.WaitForClose());
+  EXPECT_TRUE(b.WaitForClose());
+  EXPECT_TRUE(pending.WaitForClose());
+  EXPECT_EQ(listener_->Count(first, kDisconnected), 1u);
+  EXPECT_EQ(listener_->Count(second, kDisconnected), 1u);
+  EXPECT_EQ(listener_->Count(pending_clients[0], kDisconnected), 0u);
+  EXPECT_EQ(listener_->Count(pending_clients[0], kError), 0u);
+  EXPECT_EQ(listener_->Count(pending_clients[0], kConnected), 0u);
+  EXPECT_EQ(SocketServerPosixTestPeer::SocketFd(*server_), fd);
+
+  server_->HandleOnOpenStatus(pending_clients[0], 0, "late open");
+  server_->HandleOnMessageStatus(first, "stale message");
+  Drain();
+  EXPECT_EQ(listener_->Count(pending_clients[0], kConnected), 0u);
+  EXPECT_EQ(listener_->Source("stale message"), nullptr);
+  test::LoopbackTcpClient next(port_);
+  EXPECT_NE(Open(next, "next", 3), nullptr);
+  listener_->ExpectTerminationReason("disconnect");
+}
+
+TEST_F(SocketServerPosixTestSuite, StopServerNotifiesOnlyActiveOnceOnExecutor) {
+  test::LoopbackTcpClient a(port_), b(port_), pending(port_);
+  auto first = Open(a, "first", 1);
+  auto second = Open(b, "second", 2);
+  Accept();
+  const auto pending_clients =
+      SocketServerPosixTestPeer::PendingClients(*server_);
+  ASSERT_EQ(pending_clients.size(), 1u);
+  // Exercise synchronous worker joins from inside the callback executor.
+  RunOnExecutor([&] { server_->StopServer(); });
+  server_->StopServer();
+  Drain();
+  EXPECT_TRUE(a.WaitForClose());
+  EXPECT_TRUE(b.WaitForClose());
+  EXPECT_TRUE(pending.WaitForClose());
+  EXPECT_EQ(listener_->Count(first, kDisconnected), 1u);
+  EXPECT_EQ(listener_->Count(second, kDisconnected), 1u);
+  EXPECT_EQ(listener_->Count(pending_clients[0], kDisconnected), 0u);
+  EXPECT_EQ(listener_->Count(pending_clients[0], kError), 0u);
+  EXPECT_EQ(listener_->Count(pending_clients[0], kConnected), 0u);
+  EXPECT_EQ(SocketServerPosixTestPeer::SocketFd(*server_), kInvalidSocket);
+  listener_->ExpectTerminationReason("server stopped");
+}
+
+TEST_F(SocketServerPosixTestSuite,
+       DisconnectOnlyTerminatesSelectedActiveClient) {
+  test::LoopbackTcpClient a(port_), b(port_), pending(port_);
+  auto first = Open(a, "first", 1);
+  auto second = Open(b, "second", 2);
+  Accept();
+  const auto pending_clients =
+      SocketServerPosixTestPeer::PendingClients(*server_);
+  ASSERT_EQ(pending_clients.size(), 1u);
+  server_->Disconnect(first);
+  server_->Disconnect(first);
+  server_->Disconnect(pending_clients[0]);
+  Drain();
+  EXPECT_TRUE(a.WaitForClose());
+  EXPECT_TRUE(pending.WaitForClose());
+  EXPECT_EQ(listener_->Count(first, kDisconnected), 1u);
+  EXPECT_EQ(listener_->Count(second, kDisconnected), 0u);
+  EXPECT_EQ(listener_->Count(pending_clients[0], kDisconnected), 0u);
+  EXPECT_EQ(listener_->Count(pending_clients[0], kError), 0u);
+  EXPECT_TRUE(server_->Send(second, "survivor"));
+  std::string message;
+  ASSERT_TRUE(b.Read(message));
+  EXPECT_EQ(message, "survivor");
+  listener_->ExpectTerminationReason("disconnect");
+}
+
+TEST_F(SocketServerPosixTestSuite, StopAfterListenerDestructionIsSafe) {
+  test::LoopbackTcpClient peer(port_);
+  ASSERT_NE(Open(peer, "opened", 1), nullptr);
+  std::weak_ptr<RecordingListener> weak_listener = listener_;
+  listener_.reset();
+  ASSERT_TRUE(weak_listener.expired());
+  RunOnExecutor([&] { server_->StopServer(); });
+  Drain();
+  EXPECT_TRUE(peer.WaitForClose());
+}
+
+TEST(SocketServerLifecycleTest, DestructionFinishesScheduledStops) {
   core::DebugRouterCore::GetInstance();
   auto listener = std::make_shared<NoopListener>();
   auto server = std::make_shared<SocketServerPosix>(listener);
-  StopServerOnExit stop_server(server);
   uint16_t port = 0;
-  const int listener_socket = CreateLoopbackListener(port);
-  ASSERT_GE(listener_socket, 0);
-  SocketServerPosixTestPeer::AdoptListeningSocket(*server, listener_socket);
-
-  int current_sockets[2], pending_sockets[2];
-  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, current_sockets), 0);
-  base::SocketGuard current_peer(current_sockets[1]);
-  auto current = std::make_shared<UsbClient>(current_sockets[0]);
-  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, pending_sockets), 0);
-  base::SocketGuard pending_peer(pending_sockets[1]);
-  auto pending = std::make_shared<UsbClient>(pending_sockets[0]);
-  current->Init();
-  pending->Init();
-  SocketServerPosixTestPeer::SetCurrentClient(*server, current);
-  SocketServerPosixTestPeer::SetTemporaryClient(*server, pending);
-
-  server->DisconnectAllClients();
-  auto drained = std::make_shared<std::promise<void>>();
-  auto finished = drained->get_future();
-  SocketServerPosixTestPeer::SubmitCleanupWork(
-      *server, [drained]() { drained->set_value(); });
-  ASSERT_EQ(finished.wait_for(2s), std::future_status::ready);
-  for (int socket : {current_peer.Get(), pending_peer.Get()}) {
-    pollfd descriptor{socket, POLLIN, 0};
-    ASSERT_EQ(poll(&descriptor, 1, 2000), 1);
-    char byte;
-    EXPECT_EQ(recv(socket, &byte, 1, 0), 0);
-  }
-  EXPECT_EQ(SocketServerPosixTestPeer::SocketFd(*server), listener_socket);
-  base::SocketGuard next_peer(ConnectToPort(port));
-  ASSERT_GE(next_peer.Get(), 0);
+  const int fd = CreateListener(port);
+  ASSERT_GE(fd, 0);
+  SocketServerPosixTestPeer::AdoptListeningSocket(*server, fd);
+  test::LoopbackTcpClient peer(port);
+  ASSERT_TRUE(peer.IsValid());
   SocketServerPosixTestPeer::AcceptOnce(*server);
-  server->StopServer();
-  auto callbacks_drained = std::make_shared<std::promise<void>>();
-  auto callbacks_finished = callbacks_drained->get_future();
-  thread::DebugRouterExecutor::GetInstance().Post(
-      [callbacks_drained]() { callbacks_drained->set_value(); });
-  ASSERT_EQ(callbacks_finished.wait_for(2s), std::future_status::ready);
-}
-
-TEST(SocketServerPosixTestSuite,
-     AcceptsNewClientBeforeSupersededClientCleanupCompletes) {
-  auto listener = std::make_shared<NoopListener>();
-  auto server = std::make_shared<SocketServerPosix>(listener);
-  StopServerOnExit stop_server(server);
-
-  uint16_t port = 0;
-  const int listener_socket = CreateLoopbackListener(port);
-  ASSERT_GE(listener_socket, 0);
-  SocketServerPosixTestPeer::AdoptListeningSocket(*server, listener_socket);
-  ASSERT_NE(port, 0);
-
-  int old_sockets[2] = {-1, -1};
-  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, old_sockets), 0);
-  base::SocketGuard old_peer(old_sockets[1]);
-  auto old_client = std::make_shared<UsbClient>(old_sockets[0]);
-  old_client->Init();
-  std::weak_ptr<UsbClient> old_client_weak = old_client;
-  SocketServerPosixTestPeer::SetTemporaryClient(*server, old_client);
-
-  const int new_peer_socket = ConnectToPort(port);
-  ASSERT_GE(new_peer_socket, 0);
-  base::SocketGuard new_peer(new_peer_socket);
-
-  auto release_old_cleanup = std::make_shared<CountDownLatch>(1);
-  CountDownOnExit release_on_exit(release_old_cleanup);
-  auto old_work_blocked = std::make_shared<std::promise<void>>();
-  auto old_work_blocked_future = old_work_blocked->get_future();
-  SocketServerPosixTestPeer::SubmitClientWork(old_client, [=]() {
-    old_work_blocked->set_value();
-    release_old_cleanup->Await();
-  });
-  ASSERT_EQ(old_work_blocked_future.wait_for(2s), std::future_status::ready);
-  old_client.reset();
-
-  auto accept_future = std::async(std::launch::async, [server]() {
-    SocketServerPosixTestPeer::AcceptOnce(*server);
-  });
-  const bool accepted_before_cleanup =
-      accept_future.wait_for(2s) == std::future_status::ready;
-
-  auto cleanup_drained = std::make_shared<std::promise<void>>();
-  auto cleanup_drained_future = cleanup_drained->get_future();
-  SocketServerPosixTestPeer::SubmitCleanupWork(
-      *server, [=]() { cleanup_drained->set_value(); });
-  release_old_cleanup->CountDown();
-
-  ASSERT_EQ(accept_future.wait_for(2s), std::future_status::ready);
-  accept_future.get();
-  ASSERT_EQ(cleanup_drained_future.wait_for(2s), std::future_status::ready);
-
-  EXPECT_TRUE(accepted_before_cleanup);
-  EXPECT_TRUE(old_client_weak.expired());
+  // Retain the client: dropping a queued Stop must not strand its workers.
+  const auto pending = SocketServerPosixTestPeer::PendingClients(*server);
+  ASSERT_EQ(pending.size(), 1u);
+  listener.reset();
+  server->DisconnectAllClients();
+  server.reset();
+  EXPECT_TRUE(peer.WaitForClose());
+  RunOnExecutor([] {});
 }
 
 }  // namespace

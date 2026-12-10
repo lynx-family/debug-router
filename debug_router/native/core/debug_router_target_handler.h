@@ -10,6 +10,13 @@
 namespace debugrouter {
 namespace core {
 
+// Observes target lifecycle events and target-scoped messages (non-CDP
+// extensions in the session protocol, and legacy target messages).
+// OnTargetCreate() / OnTargetDestroy() run synchronously on the Plug() / Pull()
+// caller thread; OnMessage() runs on DebugRouter's executor thread.
+// Implementations must not synchronously call target lifecycle APIs (such as
+// DebugRouterCore::Plug(), Pull(), EnableAllTargets(), or
+// EnableSingleTarget()) from these callbacks.
 class DebugRouterTargetHandler {
  public:
   virtual void OnTargetCreate(int target_id, const std::string &url) = 0;

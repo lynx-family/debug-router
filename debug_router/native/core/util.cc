@@ -23,6 +23,15 @@ bool IsBuiltinCustomizedType(const std::string &type) {
          type == protocol::kRemoteDebugProtocolBodyData4Custom4ListTargets ||
          type == protocol::kRemoteDebugProtocolBodyData4Custom4MessageHandler ||
          type == protocol::kRemoteDebugProtocolBodyData4Custom4TargetList ||
+         type ==
+             protocol::kRemoteDebugProtocolBodyData4Custom4LegacyListSessions ||
+         type ==
+             protocol::kRemoteDebugProtocolBodyData4Custom4LegacySessionList ||
+         type == protocol::kRemoteDebugProtocolBodyData4Custom4CreateSession ||
+         type == protocol::kRemoteDebugProtocolBodyData4Custom4SessionCreated ||
+         type == protocol::kRemoteDebugProtocolBodyData4Custom4DestroySession ||
+         type ==
+             protocol::kRemoteDebugProtocolBodyData4Custom4SessionDestroyed ||
          type == protocol::kRemoteDebugProtocolBodyData4Custom4OpenSession ||
          type == protocol::kRemoteDebugProtocolBodyData4Custom4CloseSession ||
          type == protocol::kRemoteDebugProtocolBodyData4Custom4D2RStopAtEntry ||

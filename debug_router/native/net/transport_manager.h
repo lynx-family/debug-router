@@ -40,11 +40,7 @@ class TransportManager {
       const std::shared_ptr<core::MessageTransceiver> &connection) const;
 
   void StartTcpServer() { socket_server_->StartServer(); }
-  void StopTcpServer(
-      // intermediate state, need to be deleted after connection is refactored
-      bool invalidate_listening_port = false) {
-    socket_server_->StopServer(invalidate_listening_port);
-  }
+  void StopTcpServer() { socket_server_->StopServer(); }
 
   int32_t GetTcpListeningPort() const {
     return socket_server_ ? socket_server_->GetListeningPort()
@@ -59,7 +55,7 @@ class TransportManager {
 
   // intermediate state, need to be deleted after connection is refactored
   void RestartTcpServerWithStartPort(int32_t start_port, bool should_run) {
-    StopTcpServer(/*invalidate_listening_port=*/true);
+    StopTcpServer();
     SetTcpStartPort(start_port);
     if (should_run) {
       StartTcpServer();
@@ -137,9 +133,7 @@ class TransportManager {
   }
 
   void StartTcpServer() {}
-  void StopTcpServer(
-      // intermediate state, need to be deleted after connection is refactored
-      bool = false) {}
+  void StopTcpServer() {}
 
   int32_t GetTcpListeningPort() const { return socket_server::kInvalidPort; }
   bool HasTcpServer() const { return false; }

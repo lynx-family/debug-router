@@ -12,9 +12,9 @@
 
 #include "debug_router/native/core/debug_router_global_handler.h"
 #include "debug_router/native/core/debug_router_message_handler.h"
-#include "debug_router/native/core/debug_router_session_handler.h"
 #include "debug_router/native/core/debug_router_state_listener.h"
 #include "debug_router/native/core/debug_router_target_handler.h"
+#include "debug_router/native/core/debug_session_handler.h"
 #include "debug_router/native/core/message_transceiver.h"
 #include "debug_router/native/core/native_target.h"
 #include "debug_router/native/net/transport_manager.h"
@@ -65,6 +65,9 @@ class DebugRouterCore : public MessageTransceiverDelegate {
   void Connect(const std::string &url, const std::string &room);
   void ConnectAsync(const std::string &url, const std::string &room);
 
+  // May execute synchronously when called on DebugRouter's executor thread. Do
+  // not call from DebugSessionHandler::OnCreateSession(); use
+  // DisconnectAsync() instead.
   void Disconnect();
   void DisconnectAsync();
 
@@ -77,14 +80,21 @@ class DebugRouterCore : public MessageTransceiverDelegate {
   // target filtering.
   void SendAsync(const std::string &message);
 
-  // Sends a target-bound Customized payload and applies active-target
-  // filtering for target_id > 0. Control messages should use Send / SendAsync.
+  // Deprecated: broadcasts target-bound Customized payloads to all connections
+  // (with active-target filtering for target_id > 0). Prefer
+  // SendSessionDataAsync() for session-scoped replies.
   void SendData(const std::string &data, const std::string &type,
                 int32_t target_id, int32_t mark, bool is_object);
 
+  // Deprecated: async variant of SendData(). Prefer SendSessionDataAsync() for
+  // session-scoped replies.
   void SendDataAsync(const std::string &data, const std::string &type,
                      int32_t target_id, int32_t mark, bool is_object);
 
+  void SendSessionDataAsync(int32_t session_id, const std::string &type,
+                            const std::string &data, bool is_object = false);
+
+  // Must not be called synchronously from DebugRouterTargetHandler callbacks.
   int32_t Plug(const std::shared_ptr<core::NativeTarget> &target);
 
   int32_t GetUSBPort();
@@ -93,10 +103,13 @@ class DebugRouterCore : public MessageTransceiverDelegate {
   bool SetUSBStartPort(int32_t start_port);
 #endif
 
+  // Must not be called synchronously from DebugRouterTargetHandler callbacks.
   void Pull(int32_t target_id);
 
-  void SetSessionHandler(
-      const std::shared_ptr<DebugRouterSessionHandler> &handler);
+  // Registers the single DebugSessionHandler once. Null or subsequent calls
+  // after registration are ignored (replacement is not supported).
+  void SetDebugSessionHandler(
+      const std::shared_ptr<DebugSessionHandler> &handler);
 
   std::string GetRoomId();
   std::string GetServerUrl();
@@ -181,61 +194,53 @@ class DebugRouterCore : public MessageTransceiverDelegate {
       target_handler_map_;
 
  private:
+  void SetupGlobalSession(const MessageTransceiverPtr &source);
+  void SetDebugSessionHandlerOnExecutor(
+      const std::shared_ptr<DebugSessionHandler> &handler);
+  void DispatchGlobalSessionMessage(const MessageTransceiverPtr &source,
+                                    const std::string &type,
+                                    const std::string &message);
   processor::CreateSessionResult CreateSession(
       const MessageTransceiverPtr &source, int32_t target_id);
+  void DestroySession(const MessageTransceiverPtr &source, int32_t session_id);
+  void DispatchSessionMessage(const MessageTransceiverPtr &source,
+                              const std::string &type, int32_t session_id,
+                              const std::string &message);
   void DispatchGlobalMessage(const std::string &type,
                              const std::string &message);
-  bool AddConnection(const MessageTransceiverPtr &transceiver);
   bool RemoveConnection(const MessageTransceiverPtr &transceiver);
-  void ClearConnections();
   void PostConnect(const std::string &url, const std::string &room,
                    bool run_now = true);
-  void DisconnectOnExecutor();
   void SendOnExecutor(const std::string &message);
   void SendDataOnExecutor(const std::string &data, const std::string &type,
                           int32_t target_id, int32_t mark, bool is_object);
+  void SendSessionDataOnExecutor(int32_t session_id, const std::string &type,
+                                 const std::string &data, bool is_object);
   bool ShouldServerRun() const;
   void UpdateServerState();
   bool HasActiveConnection() const;
-  std::vector<MessageTransceiverPtr> GetUsbConnections() const;
   void FlushTargetListToAllConnections();
   void FlushTargetListOnExecutor();
   net::TransportManager transport_manager_;
   int32_t max_target_id_{0};
   int handler_count_{1};
   std::shared_ptr<report::DebugRouterNativeReport> report_;
-  std::shared_ptr<DebugRouterSessionHandler> session_handler_;
   std::vector<std::shared_ptr<core::DebugRouterStateListener> >
       state_listeners_;
   std::atomic<size_t> active_connection_count_{0};
 
   // Connection, Processor and session state is owned by DebugRouterExecutor.
   std::unique_ptr<debugrouter::processor::MessageHandler> message_handler_;
-  // intermediate state, need to be deleted after connection is refactored
-  MessageTransceiverPtr current_transceiver_;
   std::unordered_map<MessageTransceiverPtr,
                      std::shared_ptr<debugrouter::processor::Processor> >
       connections_;
-  struct SessionRoute {
-    MessageTransceiverPtr connection;
-    int32_t target_id = -1;
-    bool is_legacy = false;
-  };
   int32_t next_session_id_{1};
   std::unordered_map<int32_t, SessionRoute> sessions_;
+  std::shared_ptr<DebugSessionHandler> debug_session_handler_;
   // Deprecated: broadcasts legacy global DebugRouter.State notifications.
   void NotifyConnectStateByMessage(ConnectionState state);
-  std::string GetConnectionStateMsg(ConnectionState state);
   // Caches the last server state requested by UpdateServerState().
   std::atomic<bool> server_running_{false};
-  // Ensures UpdateServerState() has at most one executor task in flight.
-  // Repeated callers only flip dirty and let that single task absorb the
-  // merged state change instead of enqueueing more StartServer/StopServer work.
-  std::atomic<bool> server_state_update_scheduled_{false};
-  // Records that another UpdateServerState() request arrived while the current
-  // task was running, so the task must re-check ShouldServerRun() once more
-  // before it exits and apply only the latest merged server state.
-  std::atomic<bool> server_state_update_dirty_{false};
 
   std::atomic<bool> enable_all_targets_{false};
   std::atomic<bool> debug_channel_enabled_{false};
