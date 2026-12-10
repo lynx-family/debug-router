@@ -26,6 +26,8 @@ class DEBUG_ROUTER_EXPORT DebugRouterSlot
   int32_t Plug();
   void Pull();
   void SendAsync(const std::string &message);
+  // Deprecated: broadcasts target-bound Customized payloads to all connections;
+  // prefer session-scoped APIs.
   void SendDataAsync(const std::string &data, const std::string &type);
 
   // delegate methods

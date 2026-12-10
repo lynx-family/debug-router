@@ -3,6 +3,7 @@
 // LICENSE file in the root directory of this source tree.
 
 #include <chrono>
+#include <future>
 #include <utility>
 
 #include "debug_router/native/socket/socket_server_type.h"
@@ -28,15 +29,12 @@ std::shared_ptr<SocketServer> SocketServer::CreateSocketServer(
 
 SocketServer::SocketServer(
     const std::shared_ptr<SocketServerConnectionListener> &listener)
-    : listener_(listener), usb_client_(nullptr) {
+    : listener_(listener) {
   clean_executor_.init();
 }
 
 void SocketServer::ScheduleClientStop(
     const std::shared_ptr<UsbClient> &client) {
-  if (!client) {
-    return;
-  }
   clean_executor_.submit([client]() { client->Stop(); });
 }
 
@@ -44,7 +42,7 @@ bool SocketServer::Send(const std::shared_ptr<UsbClient> &client,
                         const std::string &message) {
   {
     std::lock_guard<std::mutex> lock(client_lock_);
-    if (!client || client != usb_client_) {
+    if (active_clients_.count(client) == 0) {
       return false;
     }
   }
@@ -66,164 +64,90 @@ PORT_TYPE SocketServer::GetStartPort() {
 }
 #endif
 
+void SocketServer::AcceptClient(SocketType accept_socket_fd) {
+  auto client = std::make_shared<UsbClient>(accept_socket_fd);
+  // A client must be fully initialized before Stop/Disconnect can find it.
+  client->Init();
+  std::lock_guard<std::mutex> lock(client_lock_);
+  pending_clients_.insert(client);
+  client->StartUp(std::make_shared<ClientListener>(shared_from_this()));
+}
+
 void SocketServer::HandleOnOpenStatus(std::shared_ptr<UsbClient> client,
                                       int32_t code, const std::string &reason) {
-  thread::DebugRouterExecutor::GetInstance().Post([=]() {
-    std::shared_ptr<UsbClient> old_client_;
-    bool should_notify = false;
-    {
-      std::lock_guard<std::mutex> lock(client_lock_);
-      if (temp_usb_client_ != client) {
-        LOGI("SocketServerApi OnOpen: stale client open ignored.");
-        return;
-      }
-      old_client_ = usb_client_;
-      usb_client_ = client;
-      should_notify = true;
-    }
-    LOGI("SocketServerApi OnOpen: replace old client.");
-    if (old_client_ && old_client_ != client) {
-      LOGI("SocketServerApi HandleOnOpenStatus: stop old client.");
-      ScheduleClientStop(old_client_);
-    }
-    if (should_notify) {
-      if (auto listener = listener_.lock()) {
-        listener->OnStatusChanged(client, kConnected, code, reason);
-      }
-    }
-  });
+  thread::DebugRouterExecutor::GetInstance().Post(
+      [weak_self = weak_from_this(), client, code, reason]() {
+        auto self = weak_self.lock();
+        if (!self) {
+          return;
+        }
+        {
+          std::lock_guard<std::mutex> lock(self->client_lock_);
+          if (self->pending_clients_.erase(client) == 0) {
+            return;
+          }
+          self->active_clients_.insert(client);
+        }
+        if (auto listener = self->listener_.lock()) {
+          listener->OnStatusChanged(client, kConnected, code, reason);
+        }
+      });
 }
 
 void SocketServer::HandleOnMessageStatus(std::shared_ptr<UsbClient> client,
                                          const std::string &message) {
-  thread::DebugRouterExecutor::GetInstance().Post([=]() {
-    bool is_current_client = false;
-    {
-      std::lock_guard<std::mutex> lock(client_lock_);
-      is_current_client = usb_client_ && usb_client_ == client;
-    }
-    if (!is_current_client) {
-      LOGI("SocketServerApi OnMessage: client is null or not match.");
-      return;
-    }
-    if (auto listener = listener_.lock()) {
-      listener->OnMessage(client, message);
-    }
-  });
+  thread::DebugRouterExecutor::GetInstance().Post(
+      [weak_self = weak_from_this(), client, message]() {
+        auto self = weak_self.lock();
+        if (!self) {
+          return;
+        }
+        {
+          std::lock_guard<std::mutex> lock(self->client_lock_);
+          if (self->active_clients_.count(client) == 0) {
+            return;
+          }
+        }
+        if (auto listener = self->listener_.lock()) {
+          listener->OnMessage(client, message);
+        }
+      });
 }
 
-void SocketServer::HandleOnCloseStatus(std::shared_ptr<UsbClient> client,
-                                       ConnectionStatus status, int32_t code,
-                                       const std::string &reason) {
-  thread::DebugRouterExecutor::GetInstance().Post([=]() {
-    std::shared_ptr<UsbClient> client_to_stop;
-    bool should_notify = false;
-    // True if this callback tore down a client that had already been
-    // promoted to usb_client_. Such clients must still produce a status
-    // notification even if their close/error races with a newer accept.
-    bool cleared_promoted_client = false;
-    {
-      std::lock_guard<std::mutex> lock(client_lock_);
-      const bool superseded_by_new_accept =
-          temp_usb_client_ && temp_usb_client_ != client;
-      if (superseded_by_new_accept || !usb_client_ || usb_client_ != client) {
-        if (usb_client_ == client) {
-          usb_client_ = nullptr;
-          cleared_promoted_client = true;
+void SocketServer::HandleOnTerminationStatus(std::shared_ptr<UsbClient> client,
+                                             ConnectionStatus status,
+                                             int32_t code,
+                                             const std::string &reason) {
+  thread::DebugRouterExecutor::GetInstance().Post(
+      [weak_self = weak_from_this(), client, status, code, reason]() {
+        auto self = weak_self.lock();
+        if (!self) {
+          return;
         }
-        if (temp_usb_client_ == client) {
-          temp_usb_client_ = nullptr;
+        bool was_active;
+        {
+          std::lock_guard<std::mutex> lock(self->client_lock_);
+          was_active = self->active_clients_.erase(client) > 0;
+          if (!was_active && self->pending_clients_.erase(client) == 0) {
+            return;
+          }
         }
-        client_to_stop = client;
-      } else {
-        LOGI(
-            "SocketServerApi HandleOnCloseStatus: close curr client for "
-            "OnClose.");
-        client_to_stop = usb_client_;
-        usb_client_ = nullptr;
-        if (temp_usb_client_ == client) {
-          temp_usb_client_ = nullptr;
+        self->ScheduleClientStop(client);
+        if (was_active) {
+          if (auto listener = self->listener_.lock()) {
+            listener->OnStatusChanged(client, status, code, reason);
+          }
         }
-        should_notify = true;
-      }
-    }
-    if (!should_notify && !cleared_promoted_client) {
-      LOGI(
-          "SocketServerApi OnClose: stale client closed, stop stale client "
-          "without notifying current connection.");
-      if (client_to_stop) {
-        ScheduleClientStop(client_to_stop);
-      }
-      return;
-    }
-    if (client_to_stop) {
-      ScheduleClientStop(client_to_stop);
-    }
-    if (auto listener = listener_.lock()) {
-      listener->OnStatusChanged(client, status, code, reason);
-    }
-  });
-}
-
-void SocketServer::HandleOnErrorStatus(std::shared_ptr<UsbClient> client,
-                                       ConnectionStatus status, int32_t code,
-                                       const std::string &reason) {
-  thread::DebugRouterExecutor::GetInstance().Post([=]() {
-    std::shared_ptr<UsbClient> client_to_stop;
-    bool should_notify = false;
-    // True if this callback tore down a client that had already been
-    // promoted to usb_client_. Such clients must still produce a status
-    // notification even if their close/error races with a newer accept.
-    bool cleared_promoted_client = false;
-    {
-      std::lock_guard<std::mutex> lock(client_lock_);
-      const bool superseded_by_new_accept =
-          temp_usb_client_ && temp_usb_client_ != client;
-      if (superseded_by_new_accept || !usb_client_ || usb_client_ != client) {
-        if (usb_client_ == client) {
-          usb_client_ = nullptr;
-          cleared_promoted_client = true;
-        }
-        if (temp_usb_client_ == client) {
-          temp_usb_client_ = nullptr;
-        }
-        client_to_stop = client;
-      } else {
-        LOGI(
-            "SocketServerApi HandleOnErrorStatus: close curr client for "
-            "OnError.");
-        client_to_stop = usb_client_;
-        usb_client_ = nullptr;
-        if (temp_usb_client_ == client) {
-          temp_usb_client_ = nullptr;
-        }
-        should_notify = true;
-      }
-    }
-    if (!should_notify && !cleared_promoted_client) {
-      LOGI(
-          "SocketServerApi OnError: stale client errored, stop stale client "
-          "without notifying current connection.");
-      if (client_to_stop) {
-        ScheduleClientStop(client_to_stop);
-      }
-      return;
-    }
-    if (client_to_stop) {
-      ScheduleClientStop(client_to_stop);
-    }
-    if (auto listener = listener_.lock()) {
-      listener->OnStatusChanged(client, status, code, reason);
-    }
-  });
+      });
 }
 
 void SocketServer::NotifyInit(int32_t code, const std::string &info) {
-  thread::DebugRouterExecutor::GetInstance().Post([=]() {
-    if (auto listener = listener_.lock()) {
-      listener->OnInit(code, info);
-    }
-  });
+  thread::DebugRouterExecutor::GetInstance().Post(
+      [weak_listener = listener_, code, info]() {
+        if (auto listener = weak_listener.lock()) {
+          listener->OnInit(code, info);
+        }
+      });
 }
 
 int32_t SocketServer::GetListeningPort() const {
@@ -248,17 +172,13 @@ void SocketServer::StartServer() {
   }
 }
 
-void SocketServer::StopServer(bool invalidate_listening_port) {
+void SocketServer::StopServer() {
   LOGI("SocketServer::StopServer");
-  std::shared_ptr<UsbClient> current_client;
-  std::shared_ptr<UsbClient> pending_client;
   SocketType socket_fd;
   {
     std::lock_guard<std::mutex> lock(server_state_mutex_);
     is_running_ = false;
-    if (invalidate_listening_port) {
-      listening_port_.store(kInvalidPort, std::memory_order_relaxed);
-    }
+    listening_port_.store(kInvalidPort, std::memory_order_relaxed);
     socket_fd = socket_fd_.exchange(kInvalidSocket, std::memory_order_acq_rel);
   }
   // Close socket if it's valid
@@ -275,19 +195,21 @@ void SocketServer::StopServer(bool invalidate_listening_port) {
     std::unique_lock<std::mutex> lock(server_state_mutex_);
     serving_condition_.wait(lock, [this]() { return !is_serving_; });
   }
+  ClientSet active, pending;
   {
     std::lock_guard<std::mutex> lock(client_lock_);
-    current_client = usb_client_;
-    pending_client = temp_usb_client_;
-    usb_client_ = nullptr;
-    temp_usb_client_ = nullptr;
+    active.swap(active_clients_);
+    pending.swap(pending_clients_);
   }
-  if (current_client) {
-    current_client->Stop();
+  // Client workers only post executor callbacks, so joining them here also
+  // works when StopServer itself runs on the DebugRouter executor.
+  for (const auto &client : active) {
+    client->Stop();
   }
-  if (pending_client && pending_client != current_client) {
-    pending_client->Stop();
+  for (const auto &client : pending) {
+    client->Stop();
   }
+  NotifyDisconnected(std::move(active), "server stopped");
 }
 
 SocketType SocketServer::GetValidSocket() {
@@ -348,55 +270,54 @@ void SocketServer::Close() {
 }
 
 void SocketServer::Disconnect(const std::shared_ptr<UsbClient> &client) {
-  thread::DebugRouterExecutor::GetInstance().Post([=]() {
-    {
-      std::lock_guard<std::mutex> lock(client_lock_);
-      if (!client || client != usb_client_) {
-        return;
-      }
-      usb_client_ = nullptr;
-      if (temp_usb_client_ == client) {
-        temp_usb_client_ = nullptr;
-      }
-    }
-    LOGI("SocketServerApi Disconnect: stop curr client.");
-    ScheduleClientStop(client);
-  });
+  HandleOnTerminationStatus(client, kDisconnected, -1, "disconnect");
 }
 
 void SocketServer::DisconnectAllClients() {
-  std::shared_ptr<UsbClient> current_client;
-  std::shared_ptr<UsbClient> pending_client;
+  ClientSet active, pending;
   {
     std::lock_guard<std::mutex> lock(client_lock_);
-    current_client = std::move(usb_client_);
-    pending_client = std::move(temp_usb_client_);
+    active.swap(active_clients_);
+    pending.swap(pending_clients_);
   }
-  if (current_client) {
-    ScheduleClientStop(current_client);
+  for (const auto &client : active) {
+    ScheduleClientStop(client);
   }
-  if (pending_client && pending_client != current_client) {
-    ScheduleClientStop(pending_client);
+  for (const auto &client : pending) {
+    ScheduleClientStop(client);
   }
+  NotifyDisconnected(std::move(active), "disconnect");
+}
+
+void SocketServer::NotifyDisconnected(ClientSet active, std::string reason) {
+  if (active.empty()) {
+    return;
+  }
+  thread::DebugRouterExecutor::GetInstance().Post(
+      [weak_listener = listener_, active = std::move(active),
+       reason = std::move(reason)]() {
+        if (auto listener = weak_listener.lock()) {
+          for (const auto &client : active) {
+            listener->OnStatusChanged(client, kDisconnected, -1, reason);
+          }
+        }
+      });
 }
 
 SocketServer::~SocketServer() {
+  for (const auto &client : active_clients_) {
+    client->Stop();
+  }
+  for (const auto &client : pending_clients_) {
+    client->Stop();
+  }
+  // WorkThreadExecutor::shutdown discards queued work. Finish already
+  // scheduled stops before shutting it down, even if listeners retain clients.
+  std::promise<void> drained;
+  auto done = drained.get_future();
+  clean_executor_.submit([&drained] { drained.set_value(); });
+  done.wait();
   clean_executor_.shutdown();
-  std::shared_ptr<UsbClient> current_client;
-  std::shared_ptr<UsbClient> pending_client;
-  {
-    std::lock_guard<std::mutex> lock(client_lock_);
-    current_client = usb_client_;
-    pending_client = temp_usb_client_;
-    usb_client_ = nullptr;
-    temp_usb_client_ = nullptr;
-  }
-  if (current_client) {
-    current_client->Stop();
-  }
-  if (pending_client && pending_client != current_client) {
-    pending_client->Stop();
-  }
 }
 
 }  // namespace socket_server

@@ -45,6 +45,11 @@ class MessageTransceiver
   MessageTransceiverDelegate *delegate_ = nullptr;
 };
 
+struct SessionRoute {
+  MessageTransceiverPtr connection;
+  int32_t target_id = -1;
+};
+
 }  // namespace core
 }  // namespace debugrouter
 

@@ -13,6 +13,32 @@
 namespace debugrouter {
 namespace processor {
 
+namespace {
+std::shared_ptr<protocol::CustomData4TargetList> BuildTargetListData(
+    const std::unordered_map<int, std::string> &targets) {
+  auto target_list = std::make_shared<protocol::CustomData4TargetList>();
+  Json::Reader reader;
+  Json::Value info;
+  for (const auto &pair : targets) {
+    auto target_info = std::make_shared<protocol::TargetInfo>();
+    target_info->target_id_ = pair.first;
+    std::string url;
+    if (reader.parse(pair.second, info)) {
+      target_info->type_ = info["type"].asString();
+      url = info["url"].asString();
+    } else {
+      url = pair.second;
+    }
+    if (url == protocol::kInvalidTempalteUrl) {
+      continue;
+    }
+    target_info->url_ = url;
+    target_list->list_.push_back(target_info);
+  }
+  return target_list;
+}
+}  // namespace
+
 const char *kDebugRouterErrorMessage = "DebugRouterError";
 const int kDebugRouterErrorCode = -3;
 
@@ -41,7 +67,7 @@ void Processor::Process(const std::string &message) {
 
 void Processor::process(const Json::Value &root) {
   std::shared_ptr<protocol::RemoteDebugProtocolBody> body =
-      protocol::RemoteDebugProtocol::Parse(root);
+      protocol::RemoteDebugProtocol::Parse(root, IsSessionProtocol());
   if (!body) {
     return;
   }
@@ -53,95 +79,154 @@ void Processor::process(const Json::Value &root) {
     if (init_data->client_id_ > 0) {
       LOGI("registerDevice");
       registerDevice(*init_data);
+      initialized_ = true;
+      if (message_handler_) {
+        message_handler_->OnConnectionInitialized(connection_);
+      }
     }
   } else if (body->IsProtocolBody4Registered()) {
     LOGI("joinRoom");
     joinRoom();
   } else if (body->IsProtocolBody4RoomJoined()) {
     LOGI("get targetList");
-    targetList();
+    FlushTargetList();
   } else if (body->IsProtocolBody4ChangeRoomServer()) {
     LOGI("changeRoomServer");
     auto server_data = body->AsChangeRoomServer();
     changeRoomServer(server_data->url_, server_data->room_id_);
   } else if (body->IsProtocolBody4Custom()) {
     auto custom = body->AsCustom();
-    const auto client_id = client_id_;
-    if (custom->Is4CDP()) {
-      auto cdp = custom->AsCDP();
-      if (cdp && cdp->client_id_ == client_id) {
-        processMessage("CDP", cdp->target_id_, cdp->message_);
-      }
-    } else if (custom->Is4D2RStopAtEntry()) {
-      if (custom->client_id_ == client_id) {
-        processMessage(
-            protocol::kRemoteDebugProtocolBodyData4Custom4D2RStopAtEntry, -1,
-            custom->AsD2RStopAtEntry() ? "true" : "false");
-      }
-    } else if (custom->Is4D2RStopLepusAtEntry()) {
-      if (custom->client_id_ == client_id) {
-        processMessage(
-            protocol::kRemoteDebugProtocolBodyData4Custom4D2RStopLepusAtEntry,
-            -1, custom->AsD2RStopLepusAtEntry() ? "true" : "false");
-      }
-    } else if (custom->Is4OpenCard()) {
-      LOGI("openCard");
+    if (custom->Is4OpenCard()) {
       openCard(custom->AsOpenCardData()->url);
-    } else if (custom->Is4ListTargets()) {
-      LOGI("FlushTargetList");
-      FlushTargetList();
-    } else if (custom->Is4CreateSession()) {
-      createSession(custom->AsCreateSession());
-    } else if (custom->Is4DestroySession() || custom->Is4SessionCreated() ||
-               custom->Is4SessionDestroyed()) {
-      return;
     } else if (custom->Is4MessageHandler()) {
-      LOGI("HandleAppAction");
       HandleAppAction(custom);
+    } else if (IsSessionProtocol()) {
+      processSessionProtocolCustom(custom);
     } else {
-      LOGI("extension");
-      auto ext = custom->AsExtension();
-      if (ext && ext->client_id_ == client_id) {
-        processMessage(custom->type_, ext->target_id_, ext->message_);
-      }
+      processLegacyProtocolCustom(custom);
     }
   }
 }
 
-std::string Processor::wrapStopAtEntryMessage(
-    const std::string &type, const std::string &message) const {
-  bool stop = (message == "true");
-  std::shared_ptr<protocol::RemoteDebugProtocolBody> custom =
-      protocol::RemoteDebugProtocol::CreateProtocolBody4Custom(type, client_id_,
-                                                               stop);
-  return protocol::RemoteDebugProtocol::Stringify(custom);
+void Processor::processSessionProtocolCustom(
+    const std::shared_ptr<protocol::RemoteDebugProtocolBodyData4Custom>
+        &custom) {
+  if (custom->Is4ListTargets()) {
+    sendTargetList();
+  } else if (custom->Is4CreateSession()) {
+    createSession(custom->AsCreateSession());
+  } else if (custom->Is4DestroySession()) {
+    destroySession(custom->AsDestroySession());
+  } else if (custom->Is4SessionCreated() || custom->Is4SessionDestroyed()) {
+    return;
+  } else if (custom->Is4CDP()) {
+    const auto cdp = custom->AsCDP();
+    if (cdp->client_id_ == client_id_) {
+      if (cdp->use_target_id_key_) {
+        processMessage(custom->type_, cdp->target_id_, cdp->message_);
+      } else {
+        processSessionMessage(custom->type_, cdp->target_id_, cdp->message_);
+      }
+    }
+  } else {
+    const auto ext = custom->AsExtension();
+    if (ext && ext->client_id_ == client_id_) {
+      processMessage(custom->type_, ext->target_id_, ext->message_);
+    }
+  }
 }
 
-std::string Processor::WrapCustomizedMessage(const std::string &type,
-                                             int target_id,
-                                             const std::string &message,
-                                             int mark, bool isObject) {
-  // handle legacy message type
+void Processor::processLegacyProtocolCustom(
+    const std::shared_ptr<protocol::RemoteDebugProtocolBodyData4Custom>
+        &custom) {
+  if (custom->Is4LegacyListSessions()) {
+    sendLegacySessionList();
+  } else if (custom->Is4CDP()) {
+    const auto cdp = custom->AsCDP();
+    if (cdp->client_id_ == client_id_) {
+      processMessage("CDP", cdp->target_id_, cdp->message_);
+    }
+  } else if (custom->Is4D2RStopAtEntry()) {
+    if (custom->client_id_ == client_id_) {
+      processMessage(custom->type_, -1,
+                     custom->AsD2RStopAtEntry() ? "true" : "false");
+    }
+  } else if (custom->Is4D2RStopLepusAtEntry()) {
+    if (custom->client_id_ == client_id_) {
+      processMessage(custom->type_, -1,
+                     custom->AsD2RStopLepusAtEntry() ? "true" : "false");
+    }
+  } else {
+    const auto ext = custom->AsExtension();
+    if (ext && ext->client_id_ == client_id_) {
+      processMessage(custom->type_, ext->target_id_, ext->message_);
+    }
+  }
+}
+
+std::string Processor::WrapSessionMessage(const std::string &type,
+                                          int32_t session_id,
+                                          const std::string &message,
+                                          bool is_object) {
+  return wrapMessage(type, session_id, /*use_target_id_key=*/false, message, -1,
+                     is_object);
+}
+
+std::string Processor::WrapTargetMessage(const std::string &type,
+                                         int32_t target_id,
+                                         const std::string &message,
+                                         bool is_object) {
+  return wrapMessage(type, target_id, /*use_target_id_key=*/true, message, -1,
+                     is_object);
+}
+
+std::string Processor::WrapLegacyCustomizedMessage(const std::string &type,
+                                                   int target_id,
+                                                   const std::string &message,
+                                                   int mark, bool is_object) {
   if (type == protocol::kRemoteDebugProtocolBodyData4Custom4R2DStopAtEntry ||
       type ==
           protocol::kRemoteDebugProtocolBodyData4Custom4R2DStopLepusAtEntry) {
-    return wrapStopAtEntryMessage(type, message);
+    auto body = protocol::RemoteDebugProtocol::CreateProtocolBody4Custom(
+        type, client_id_, message == "true");
+    return protocol::RemoteDebugProtocol::Stringify(body, mark);
   }
-
-  const auto client_id = client_id_;
-  std::shared_ptr<protocol::CustomData4CDP> cdp_data =
-      std::make_shared<protocol::CustomData4CDP>();
-  cdp_data->client_id_ = client_id;
-  cdp_data->target_id_ = target_id;
-  cdp_data->message_ = message;
-  cdp_data->is_object_ = isObject;
-  std::shared_ptr<protocol::RemoteDebugProtocolBody> custom =
-      protocol::RemoteDebugProtocol::CreateProtocolBody4Custom(type, client_id,
-                                                               cdp_data);
-  return protocol::RemoteDebugProtocol::Stringify(custom, mark);
+  return wrapMessage(type, target_id, /*use_target_id_key=*/false, message,
+                     mark, is_object);
 }
 
-void Processor::FlushTargetList() { targetList(); }
+std::string Processor::wrapMessage(const std::string &type, int32_t route_id,
+                                   bool use_target_id_key,
+                                   const std::string &message, int mark,
+                                   bool is_object) {
+  auto data = std::make_shared<protocol::CustomData4CDP>();
+  data->client_id_ = client_id_;
+  data->target_id_ = route_id;
+  data->use_target_id_key_ = use_target_id_key;
+  data->message_ = message;
+  data->is_object_ = is_object;
+  auto body = protocol::RemoteDebugProtocol::CreateProtocolBody4Custom(
+      type, client_id_, data);
+  return protocol::RemoteDebugProtocol::Stringify(body, mark);
+}
+
+void Processor::SendSessionDestroyed(int32_t session_id) {
+  auto data = std::make_shared<protocol::CustomData4SessionDestroyed>();
+  data->client_id_ = client_id_;
+  data->session_id_ = session_id;
+  auto body =
+      protocol::RemoteDebugProtocol::CreateProtocolBody4SessionDestroyed(
+          client_id_, data);
+  connection_->Send(protocol::RemoteDebugProtocol::Stringify(body));
+}
+
+void Processor::FlushTargetList() {
+  if (IsSessionProtocol()) {
+    sendTargetList();
+  } else {
+    sendLegacySessionList();
+  }
+}
 
 void Processor::registerDevice(
     const protocol::RemoteDebugProtocolBodyData4Init &init) {
@@ -162,9 +247,7 @@ bool Processor::IsSessionProtocol() const {
 void Processor::createSession(
     const std::shared_ptr<protocol::CustomData4CreateSession> &create_data) {
   const auto client_id = client_id_;
-  const bool is_session_protocol = IsSessionProtocol();
-  if (!is_session_protocol || !create_data ||
-      create_data->client_id_ != client_id) {
+  if (create_data->client_id_ != client_id) {
     return;
   }
   const auto result =
@@ -184,6 +267,16 @@ void Processor::createSession(
   connection_->Send(protocol::RemoteDebugProtocol::Stringify(body));
 }
 
+void Processor::destroySession(
+    const std::shared_ptr<protocol::CustomData4DestroySession> &destroy_data) {
+  if (destroy_data->client_id_ != client_id_) {
+    return;
+  }
+  if (message_handler_) {
+    message_handler_->DestroySession(connection_, destroy_data->session_id_);
+  }
+}
+
 void Processor::joinRoom() {
   std::shared_ptr<protocol::RemoteDebugProtocolBody> body =
       protocol::RemoteDebugProtocol::CreateProtocolBody4JoinRoom(
@@ -198,36 +291,20 @@ void Processor::reportError(const std::string &error) {
   }
 }
 
-void Processor::targetList() {
+void Processor::sendTargetList() {
   if (message_handler_) {
-    std::unique_ptr<protocol::CustomData4TargetList> target_list =
-        std::make_unique<protocol::CustomData4TargetList>();
-    const auto client_id = client_id_;
-    target_list->include_target_id_ = IsSessionProtocol();
-    Json::Reader reader;
-    Json::Value info;
-    for (const auto &pair : message_handler_->GetTargetList()) {
-      std::shared_ptr<protocol::TargetInfo> target_info =
-          std::make_shared<protocol::TargetInfo>();
-      target_info->target_id_ = pair.first;
+    auto body = protocol::RemoteDebugProtocol::CreateProtocolBody4Custom(
+        protocol::kRemoteDebugProtocolBodyData4Custom4TargetList, client_id_,
+        BuildTargetListData(message_handler_->GetTargetList()));
+    connection_->Send(protocol::RemoteDebugProtocol::Stringify(body));
+  }
+}
 
-      std::string url;
-      if (reader.parse(pair.second, info)) {
-        target_info->type_ = info["type"].asString();
-        url = info["url"].asString();
-      } else {
-        url = pair.second;
-      }
-      if (url.compare(protocol::kInvalidTempalteUrl) == 0) {
-        continue;
-      }
-      target_info->url_ = url;
-      target_list->list_.push_back(target_info);
-    }
-    std::shared_ptr<protocol::RemoteDebugProtocolBody> body =
-        protocol::RemoteDebugProtocol::CreateProtocolBody4Custom(
-            protocol::kRemoteDebugProtocolBodyData4Custom4TargetList, client_id,
-            std::move(target_list));
+void Processor::sendLegacySessionList() {
+  if (message_handler_) {
+    auto body = protocol::RemoteDebugProtocol::CreateProtocolBody4Custom(
+        protocol::kRemoteDebugProtocolBodyData4Custom4LegacySessionList,
+        client_id_, BuildTargetListData(message_handler_->GetTargetList()));
     connection_->Send(protocol::RemoteDebugProtocol::Stringify(body));
   }
 }
@@ -289,6 +366,14 @@ void Processor::processMessage(const std::string &type, int target_id,
                                const std::string &message) {
   if (message_handler_) {
     message_handler_->OnMessage(connection_, type, target_id, message);
+  }
+}
+
+void Processor::processSessionMessage(const std::string &type,
+                                      int32_t session_id,
+                                      const std::string &message) {
+  if (message_handler_) {
+    message_handler_->OnSessionMessage(connection_, type, session_id, message);
   }
 }
 
