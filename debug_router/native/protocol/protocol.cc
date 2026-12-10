@@ -87,11 +87,16 @@ const char *kRemoteDebugServerEvent4ChangeRoomServerAck = "ChangeRoomServerAck";
 const char *kRemoteDebugServerEvent4Custom = "Customized";
 
 const char *kRemoteDebugProtocolBodyData4CDP = "CDP";
+
+const char *kRemoteDebugProtocolBodyData4Custom4ListTargets = "ListTarget";
+const char *kRemoteDebugProtocolBodyData4Custom4TargetList = "TargetList";
 // Obsoleted legacy protocol: Target-list request name.
-const char *kRemoteDebugProtocolBodyData4Custom4ListTargets = "ListSession";
+const char *kRemoteDebugProtocolBodyData4Custom4LegacyListSessions =
+    "ListSession";
 const char *kRemoteDebugProtocolBodyData4Custom4MessageHandler = "App";
 // Obsoleted legacy protocol: Target-list event name.
-const char *kRemoteDebugProtocolBodyData4Custom4TargetList = "SessionList";
+const char *kRemoteDebugProtocolBodyData4Custom4LegacySessionList =
+    "SessionList";
 // Obsoleted legacy protocol: historical messages, not new Session APIs.
 const char *kRemoteDebugProtocolBodyData4Custom4OpenSession = "OpenSession";
 const char *kRemoteDebugProtocolBodyData4Custom4CloseSession = "CloseSession";
@@ -506,7 +511,52 @@ std::shared_ptr<RemoteDebugProtocolBody> CreateProtocolBody4Custom(
   return custom_body;
 }
 
-std::shared_ptr<RemoteDebugProtocolBody> Parse(const Json::Value &value) {
+std::shared_ptr<RemoteDebugProtocolBody> ParseListTargetsPayload(
+    const std::string &event_str, const std::string &type, int32_t sender,
+    const Json::Value &payload) {
+  auto custom_data = std::make_shared<RemoteDebugProtocolBodyData4Custom>();
+  auto list_targets = std::make_shared<CustomData4ListTargets>();
+  if (payload.isObject()) {
+    const Json::Value &client_id = payload[kKeyClientId];
+    if (client_id.isInt()) {
+      list_targets->client_id_ = client_id.asInt();
+    }
+  }
+  custom_data->list_targets_data_ = list_targets;
+  custom_data->type_ = type;
+  custom_data->client_id_ = sender;
+  return std::make_shared<RemoteDebugProtocolBody>(event_str, custom_data);
+}
+
+std::shared_ptr<RemoteDebugProtocolBody> ParseRoutedCustomPayload(
+    const std::string &type, int32_t sender, const Json::Value &payload,
+    bool use_target_id_key) {
+  if (!payload.isObject()) {
+    return nullptr;
+  }
+  const auto &route_id =
+      payload[use_target_id_key ? kKeyTargetId : kLegacyTargetId];
+  const auto &client_id = payload[kKeyClientId];
+  const auto &message = payload[kKeyMessage];
+  if (!client_id.isInt() || !route_id.isInt() ||
+      !(message.isString() || message.isObject())) {
+    return nullptr;
+  }
+  auto cdp = std::make_shared<CustomData4CDP>();
+  cdp->client_id_ = client_id.asInt();
+  cdp->target_id_ = route_id.asInt();
+  cdp->use_target_id_key_ = use_target_id_key;
+  if (message.isString()) {
+    cdp->message_ = message.asString();
+  } else {
+    Json::FastWriter fastWriter;
+    cdp->message_ = fastWriter.write(message);
+  }
+  return CreateProtocolBody4Custom(type, sender, cdp);
+}
+
+std::shared_ptr<RemoteDebugProtocolBody> Parse(const Json::Value &value,
+                                               bool is_session_protocol) {
   const Json::Value &event = value[kKeyEvent];
   if (event.isString()) {
     std::string eventStr = event.asString();
@@ -556,26 +606,10 @@ std::shared_ptr<RemoteDebugProtocolBody> Parse(const Json::Value &value) {
         const Json::Value &sender = data[kKeySender];
         const Json::Value &payload = data[kKeyData];
         if (message_type.isString() && sender.isInt()) {
-          // parsing custom data 4 stop at entry & stop lepus at entry
-          if (message_type.asString().compare(
-                  kRemoteDebugProtocolBodyData4Custom4D2RStopAtEntry) == 0 ||
-              message_type.asString().compare(
-                  kRemoteDebugProtocolBodyData4Custom4D2RStopLepusAtEntry) ==
-                  0) {
-            if (payload.isObject()) {
-              const Json::Value &client_id = payload[kKeyClientId];
-              const Json::Value &stop_at_entry = payload[kKeyStopAtEntry];
-              if (client_id.isInt() && stop_at_entry.isBool()) {
-                return CreateProtocolBody4Custom(message_type.asString(),
-                                                 client_id.asInt(),
-                                                 stop_at_entry.asBool());
-              }
-            }
-          }
+          const std::string type = message_type.asString();
 
-          // parsing custom data 4 open card
-          if (message_type.asString().compare(
-                  kRemoteDebugProtocolBodyData4Custom4OpenCard) == 0) {
+          // Shared by session (>= 1.0) and legacy protocols: OpenCard and App.
+          if (type == kRemoteDebugProtocolBodyData4Custom4OpenCard) {
             if (payload.isObject()) {
               const Json::Value &open_type = payload[kKeyType];
               const Json::Value &open_url = payload[kKeyUrl];
@@ -585,29 +619,10 @@ std::shared_ptr<RemoteDebugProtocolBody> Parse(const Json::Value &value) {
                     open_type.asString(), open_url.asString());
               }
             }
+            return nullptr;
           }
 
-          if (message_type.asString().compare(
-                  kRemoteDebugProtocolBodyData4Custom4ListTargets) == 0) {
-            auto custom_data =
-                std::make_shared<RemoteDebugProtocolBodyData4Custom>();
-            auto list_targets = std::make_shared<CustomData4ListTargets>();
-            if (payload.isObject()) {
-              const Json::Value client_id = payload[kKeyClientId];
-              if (client_id.isInt()) {
-                list_targets->client_id_ = client_id.asInt();
-              }
-            }
-            custom_data->list_targets_data_ = list_targets;
-            custom_data->type_ =
-                kRemoteDebugProtocolBodyData4Custom4ListTargets;
-            auto body = std::make_shared<RemoteDebugProtocolBody>(eventStr,
-                                                                  custom_data);
-            return body;
-          }
-
-          if (message_type.asString().compare(
-                  kRemoteDebugProtocolBodyData4Custom4MessageHandler) == 0) {
+          if (type == kRemoteDebugProtocolBodyData4Custom4MessageHandler) {
             if (payload.isObject()) {
               const Json::Value &client_id = payload[kKeyClientId];
               const Json::Value &message = payload[kKeyMessage];
@@ -626,62 +641,75 @@ std::shared_ptr<RemoteDebugProtocolBody> Parse(const Json::Value &value) {
                                                    params_string, kParams);
               auto app_protocol_data = std::make_shared<AppProtocolData>(
                   client_id.asInt(), app_message_data);
-              return CreateProtocolBody4AppMessage(
-                  message_type.asString(), sender.asInt(), app_protocol_data);
+              return CreateProtocolBody4AppMessage(type, sender.asInt(),
+                                                   app_protocol_data);
             }
+            return nullptr;
           }
 
-          const std::string type = message_type.asString();
-          if (type == kRemoteDebugProtocolBodyData4Custom4CreateSession) {
-            auto session = CustomData4CreateSession::Parse(payload);
-            return session ? CreateProtocolBody4CreateSession(sender.asInt(),
-                                                              session)
-                           : nullptr;
-          }
-          if (type == kRemoteDebugProtocolBodyData4Custom4SessionCreated) {
-            auto session = CustomData4SessionCreated::Parse(payload);
-            return session ? CreateProtocolBody4SessionCreated(sender.asInt(),
-                                                               session)
-                           : nullptr;
-          }
-          if (type == kRemoteDebugProtocolBodyData4Custom4DestroySession) {
-            auto session = CustomData4DestroySession::Parse(payload);
-            return session ? CreateProtocolBody4DestroySession(sender.asInt(),
-                                                               session)
-                           : nullptr;
-          }
-          if (type == kRemoteDebugProtocolBodyData4Custom4SessionDestroyed) {
-            auto session = CustomData4SessionDestroyed::Parse(payload);
-            return session ? CreateProtocolBody4SessionDestroyed(sender.asInt(),
+          if (is_session_protocol) {
+            if (type == kRemoteDebugProtocolBodyData4Custom4ListTargets) {
+              return ParseListTargetsPayload(eventStr, type, sender.asInt(),
+                                             payload);
+            }
+            if (type == kRemoteDebugProtocolBodyData4Custom4CreateSession) {
+              auto session = CustomData4CreateSession::Parse(payload);
+              return session ? CreateProtocolBody4CreateSession(sender.asInt(),
+                                                                session)
+                             : nullptr;
+            }
+            if (type == kRemoteDebugProtocolBodyData4Custom4SessionCreated) {
+              auto session = CustomData4SessionCreated::Parse(payload);
+              return session ? CreateProtocolBody4SessionCreated(sender.asInt(),
                                                                  session)
-                           : nullptr;
+                             : nullptr;
+            }
+            if (type == kRemoteDebugProtocolBodyData4Custom4DestroySession) {
+              auto session = CustomData4DestroySession::Parse(payload);
+              return session ? CreateProtocolBody4DestroySession(sender.asInt(),
+                                                                 session)
+                             : nullptr;
+            }
+            if (type == kRemoteDebugProtocolBodyData4Custom4SessionDestroyed) {
+              auto session = CustomData4SessionDestroyed::Parse(payload);
+              return session ? CreateProtocolBody4SessionDestroyed(
+                                   sender.asInt(), session)
+                             : nullptr;
+            }
+            if (type == kRemoteDebugProtocolBodyData4CDP) {
+              if (!payload.isObject()) {
+                return nullptr;
+              }
+              const bool is_global_target =
+                  !payload.isMember(kLegacyTargetId) &&
+                  payload[kKeyTargetId].isInt() &&
+                  payload[kKeyTargetId].asInt() == kGlobalTargetId;
+              return ParseRoutedCustomPayload(type, sender.asInt(), payload,
+                                              is_global_target);
+            }
+            return ParseRoutedCustomPayload(type, sender.asInt(), payload,
+                                            /*use_target_id_key=*/true);
           }
 
-          // parsing custom data 4 cdp & other
-          if (payload.isObject()) {
-            const bool use_target_id_key =
-                type != kRemoteDebugProtocolBodyData4CDP &&
-                payload.isMember(kKeyTargetId);
-            const Json::Value &target_id =
-                payload[use_target_id_key ? kKeyTargetId : kLegacyTargetId];
-            const Json::Value &client_id = payload[kKeyClientId];
-            const Json::Value &message = payload[kKeyMessage];
-            std::shared_ptr<CustomData4CDP> cdp =
-                std::make_shared<CustomData4CDP>();
-            if (client_id.isInt() && target_id.isInt() &&
-                (message.isString() || message.isObject())) {
-              cdp->client_id_ = client_id.asInt();
-              cdp->target_id_ = target_id.asInt();
-              cdp->use_target_id_key_ = use_target_id_key;
-              if (message.isString()) {
-                cdp->message_ = message.asString();
-              } else {
-                Json::FastWriter fastWriter;
-                cdp->message_ = fastWriter.write(message);
+          // Legacy protocol: StopAtEntry, ListSession, CDP and extensions.
+          if (type == kRemoteDebugProtocolBodyData4Custom4D2RStopAtEntry ||
+              type == kRemoteDebugProtocolBodyData4Custom4D2RStopLepusAtEntry) {
+            if (payload.isObject()) {
+              const Json::Value &client_id = payload[kKeyClientId];
+              const Json::Value &stop_at_entry = payload[kKeyStopAtEntry];
+              if (client_id.isInt() && stop_at_entry.isBool()) {
+                return CreateProtocolBody4Custom(type, client_id.asInt(),
+                                                 stop_at_entry.asBool());
               }
-              return CreateProtocolBody4Custom(type, sender.asInt(), cdp);
             }
+            return nullptr;
           }
+          if (type == kRemoteDebugProtocolBodyData4Custom4LegacyListSessions) {
+            return ParseListTargetsPayload(eventStr, type, sender.asInt(),
+                                           payload);
+          }
+          return ParseRoutedCustomPayload(type, sender.asInt(), payload,
+                                          /*use_target_id_key=*/false);
         }
       }
     }

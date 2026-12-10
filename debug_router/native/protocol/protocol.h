@@ -33,6 +33,8 @@ extern const char *kRemoteDebugServerEvent4Custom;
 
 extern const char *kRemoteDebugProtocolBodyData4CDP;
 extern const char *kRemoteDebugProtocolBodyData4Custom4ListTargets;
+extern const char *kRemoteDebugProtocolBodyData4Custom4LegacyListSessions;
+extern const char *kRemoteDebugProtocolBodyData4Custom4LegacySessionList;
 extern const char *kRemoteDebugProtocolBodyData4Custom4MessageHandler;
 extern const char *kRemoteDebugProtocolBodyData4Custom4TargetList;
 extern const char *kRemoteDebugProtocolBodyData4Custom4OpenSession;
@@ -186,18 +188,16 @@ struct TargetInfo {
 
 struct CustomData4TargetList : public Stringifiable {
   std::vector<std::shared_ptr<TargetInfo>> list_;
-  bool include_target_id_ = false;
 
   ~CustomData4TargetList() override = default;
 
-  void Stringify(Json::Value &ref) override {
+  void Stringify(Json::Value &ref) override { Stringify(ref, kKeyTargetId); }
+
+  void Stringify(Json::Value &ref, const char *id_key) {
     Json::Value v(Json::arrayValue);
     for (std::shared_ptr<TargetInfo> it : list_) {
       Json::Value targetItem(Json::objectValue);
-      targetItem[kLegacyTargetId] = it->target_id_;
-      if (include_target_id_) {
-        targetItem[kKeyTargetId] = it->target_id_;
-      }
+      targetItem[id_key] = it->target_id_;
       targetItem[kKeyUrl] = it->url_;
       targetItem[kKeyType] = it->type_;
       v[v.size()] = targetItem;
@@ -262,8 +262,10 @@ struct AppMessageData : public Stringifiable {
   }
 };
 
+constexpr int32_t kGlobalTargetId = -1;
+
 struct CustomData4CDP : public Stringifiable {
-  int target_id_;
+  int32_t target_id_ = -1;
   RemoteDebugPrococolClientId client_id_;
   std::string message_;
   bool is_object_ = false;
@@ -301,7 +303,7 @@ struct CustomData4OpenCard : public Stringifiable {
 };
 
 struct CustomData4ListTargets : public Stringifiable {
-  RemoteDebugPrococolClientId client_id_;
+  RemoteDebugPrococolClientId client_id_ = 0;
   void Stringify(Json::Value &ref) override {
     Json::Value v(Json::objectValue);
     v[kKeyClientId] = client_id_;
@@ -386,7 +388,9 @@ struct RemoteDebugProtocolBodyData4Custom : public Stringifiable {
     v[kKeySender] = client_id_;
 
     if (Is4TargetList() && target_data_list_) {
-      this->target_data_list_->Stringify(v[kKeyData]);
+      target_data_list_->Stringify(v[kKeyData]);
+    } else if (Is4LegacySessionList() && target_data_list_) {
+      target_data_list_->Stringify(v[kKeyData], kLegacyTargetId);
       // concatenate signature data
       Json::FastWriter writer;
       std::string sig_data = writer.write(v[kKeyData]) + kSignatureSalt;
@@ -398,6 +402,8 @@ struct RemoteDebugProtocolBodyData4Custom : public Stringifiable {
       }
       // generate signature
       v[kKeySignature] = md5(sig_data_tight);
+    } else if (cdp_data_) {
+      cdp_data_->Stringify(v[kKeyData]);
     } else if (Is4R2DStopAtEntry()) {
       v[kKeyData] = should_stop_at_entry_;
     } else if (Is4R2DStopLepusAtEntry()) {
@@ -411,8 +417,6 @@ struct RemoteDebugProtocolBodyData4Custom : public Stringifiable {
     } else if ((Is4DestroySession() || Is4SessionDestroyed()) &&
                session_id_data_) {
       session_id_data_->Stringify(v[kKeyData]);
-    } else if (cdp_data_) {
-      this->cdp_data_->Stringify(v[kKeyData]);
     }
     ref = v;
   }
@@ -421,6 +425,9 @@ struct RemoteDebugProtocolBodyData4Custom : public Stringifiable {
   std::shared_ptr<CustomData4Extension> AsExtension() { return cdp_data_; }
   bool Is4TargetList() {
     return type_.compare(kRemoteDebugProtocolBodyData4Custom4TargetList) == 0;
+  }
+  bool Is4LegacySessionList() {
+    return type_ == kRemoteDebugProtocolBodyData4Custom4LegacySessionList;
   }
   std::shared_ptr<CustomData4TargetList> AsTargetList() {
     return target_data_list_;
@@ -474,6 +481,9 @@ struct RemoteDebugProtocolBodyData4Custom : public Stringifiable {
   }
   bool Is4ListTargets() {
     return !type_.compare(kRemoteDebugProtocolBodyData4Custom4ListTargets);
+  }
+  bool Is4LegacyListSessions() {
+    return type_ == kRemoteDebugProtocolBodyData4Custom4LegacyListSessions;
   }
   bool Is4MessageHandler() {
     return !type_.compare(kRemoteDebugProtocolBodyData4Custom4MessageHandler);
@@ -597,7 +607,8 @@ struct RemoteDebugProtocolBody {
 
 namespace RemoteDebugProtocol {
 
-std::shared_ptr<RemoteDebugProtocolBody> Parse(const Json::Value &value);
+std::shared_ptr<RemoteDebugProtocolBody> Parse(
+    const Json::Value &value, bool is_session_protocol = false);
 std::string Stringify(const std::shared_ptr<RemoteDebugProtocolBody> body);
 std::string Stringify(const std::shared_ptr<RemoteDebugProtocolBody> body,
                       int mark);

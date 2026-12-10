@@ -5,6 +5,7 @@
 #include "debug_router/native/core/util.h"
 
 #include "gtest/gtest.h"
+#include "json/json.h"
 
 namespace debugrouter {
 namespace util {
@@ -57,19 +58,17 @@ TEST(UtilTest, LogAppCustomizedMessageAsInfo) {
   EXPECT_EQ(VerboseMessageLogLevel::kInfo, GetVerboseMessageLogLevel(message));
 }
 
-TEST(UtilTest, LogListTargetCustomizedMessageAsInfo) {
-  const std::string message = R"({
-    "event":"Customized",
-    "data":{
-      "type":"ListSession",
-      "sender":8901,
-      "data":{
-        "client_id":8901
-      }
-    }
-  })";
-
-  EXPECT_EQ(VerboseMessageLogLevel::kInfo, GetVerboseMessageLogLevel(message));
+TEST(UtilTest, LogNewAndLegacySessionControlMessagesAsInfo) {
+  Json::Value message;
+  message["event"] = "Customized";
+  for (const char* type : {"ListTarget", "TargetList", "ListSession",
+                           "SessionList", "CreateSession", "SessionCreated",
+                           "DestroySession", "SessionDestroyed"}) {
+    SCOPED_TRACE(type);
+    message["data"]["type"] = type;
+    EXPECT_EQ(VerboseMessageLogLevel::kInfo,
+              GetVerboseMessageLogLevel(message.toStyledString()));
+  }
 }
 
 TEST(UtilTest, LogBuiltinCustomizedMessageAsInfo) {

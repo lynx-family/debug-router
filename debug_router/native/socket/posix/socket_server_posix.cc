@@ -14,7 +14,6 @@
 
 #include "debug_router/native/core/util.h"
 #include "debug_router/native/log/logging.h"
-#include "debug_router/native/socket/usb_client.h"
 
 namespace debugrouter {
 namespace socket_server {
@@ -102,10 +101,7 @@ int32_t SocketServerPosix::InitSocket() {
 
 void SocketServerPosix::Start(SocketType socket_fd) {
   LOGI("server socket:" << socket_fd);
-  struct sockaddr_in addr;
-  socklen_t addrLen = sizeof(addr);
-  SocketType accept_socket_fd =
-      accept(socket_fd, (struct sockaddr *)(&addr), &addrLen);
+  SocketType accept_socket_fd = accept(socket_fd, nullptr, nullptr);
   if (accept_socket_fd == kInvalidSocket) {
     Close();
     LOGE("accept socket error:" << GetErrorMessage());
@@ -113,22 +109,7 @@ void SocketServerPosix::Start(SocketType socket_fd) {
     return;
   }
   LOGI("accept usbclient socket:" << accept_socket_fd);
-  std::shared_ptr<UsbClient> old_temp_client;
-  LOGI("create a new usb client.");
-  auto new_temp_client = std::make_shared<UsbClient>(accept_socket_fd);
-  {
-    std::lock_guard<std::mutex> lock(client_lock_);
-    old_temp_client = temp_usb_client_;
-    temp_usb_client_ = new_temp_client;
-  }
-  if (old_temp_client) {
-    LOGI("close last connector, destroy temp_usb_client_.");
-    ScheduleClientStop(old_temp_client);
-  }
-  std::shared_ptr<ClientListener> listener =
-      std::make_shared<ClientListener>(shared_from_this());
-  new_temp_client->Init();
-  new_temp_client->StartUp(listener);
+  AcceptClient(accept_socket_fd);
 }
 
 void SocketServerPosix::CloseSocket(int socket_fd) {

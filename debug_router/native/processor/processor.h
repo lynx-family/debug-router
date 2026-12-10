@@ -24,32 +24,54 @@ class Processor {
   Processor(core::MessageTransceiverPtr connection,
             MessageHandler *message_handler);
   void Process(const std::string &message);
-  std::string WrapCustomizedMessage(const std::string &type, int target_id,
-                                    const std::string &message, int mark,
-                                    bool isObject = false);
+  void SendSessionDestroyed(int32_t session_id);
+  std::string WrapSessionMessage(const std::string &type, int32_t session_id,
+                                 const std::string &message,
+                                 bool is_object = false);
+  std::string WrapTargetMessage(const std::string &type, int32_t target_id,
+                                const std::string &message,
+                                bool is_object = false);
+  std::string WrapLegacyCustomizedMessage(const std::string &type,
+                                          int target_id,
+                                          const std::string &message, int mark,
+                                          bool is_object = false);
   void FlushTargetList();
+  bool IsSessionProtocol() const;
+  bool IsInitialized() const { return initialized_; }
 
  private:
   void registerDevice(const protocol::RemoteDebugProtocolBodyData4Init &init);
-  bool IsSessionProtocol() const;
   void createSession(
       const std::shared_ptr<protocol::CustomData4CreateSession> &create_data);
+  void destroySession(
+      const std::shared_ptr<protocol::CustomData4DestroySession> &destroy_data);
   void joinRoom();
   void reportError(const std::string &error);
-  void targetList();
+  void processSessionProtocolCustom(
+      const std::shared_ptr<protocol::RemoteDebugProtocolBodyData4Custom>
+          &custom);
+  void processLegacyProtocolCustom(
+      const std::shared_ptr<protocol::RemoteDebugProtocolBodyData4Custom>
+          &custom);
+  void sendTargetList();
+  void sendLegacySessionList();
   void changeRoomServer(const std::string &url, const std::string &room);
   void openCard(const std::string &url);
   void processMessage(const std::string &type, int target_id,
                       const std::string &message);
+  void processSessionMessage(const std::string &type, int32_t session_id,
+                             const std::string &message);
   void HandleAppAction(
       const std::shared_ptr<protocol::RemoteDebugProtocolBodyData4Custom>
           custom_data);
-  std::string wrapStopAtEntryMessage(const std::string &type,
-                                     const std::string &message) const;
+  std::string wrapMessage(const std::string &type, int32_t route_id,
+                          bool use_target_id_key, const std::string &message,
+                          int mark, bool is_object);
 
   const core::MessageTransceiverPtr connection_;
   MessageHandler *const message_handler_;
   protocol::RemoteDebugPrococolClientId client_id_{0};
+  bool initialized_{false};
   std::optional<protocol::ProtocolVersion> negotiated_version_;
 
   void process(const Json::Value &root);

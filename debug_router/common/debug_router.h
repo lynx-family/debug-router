@@ -55,9 +55,13 @@ class DEBUG_ROUTER_EXPORT DebugRouter {
 
   void SendAsync(const std::string &message);
 
+  // Deprecated: broadcasts target-bound Customized payloads to all connections;
+  // prefer session-scoped APIs.
   void SendDataAsync(const std::string &data, const std::string &type,
                      int32_t target_id);
 
+  // Deprecated: broadcasts target-bound Customized payloads to all connections;
+  // prefer session-scoped APIs.
   void SendDataAsync(const std::string &data, const std::string &type,
                      int32_t target_id, bool is_object);
 
