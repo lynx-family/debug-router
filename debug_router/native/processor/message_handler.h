@@ -30,12 +30,14 @@ class MessageHandler {
       const core::MessageTransceiverPtr &source) {}
   virtual CreateSessionResult CreateSession(
       const core::MessageTransceiverPtr &source, int32_t target_id) = 0;
-  // Routes by target. Legacy messages carry the target ID in session_id.
-  // Target -1 selects the global route for this connection, including global
-  // CDP.
+  // Routes extensions by target and global CDP by connection.
   virtual void OnMessage(const core::MessageTransceiverPtr &source,
                          const std::string &type, int target_id,
                          const std::string &message) = 0;
+  // Legacy CDP carries the target ID in the session_id field.
+  virtual void OnLegacyCDPMessage(const core::MessageTransceiverPtr &source,
+                                  int32_t target_id,
+                                  const std::string &message) = 0;
   // Routes CDP by the session_id returned by CreateSession on this connection.
   virtual void OnSessionMessage(const core::MessageTransceiverPtr &source,
                                 const std::string &type, int32_t session_id,

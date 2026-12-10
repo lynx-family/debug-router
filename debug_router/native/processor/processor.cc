@@ -144,7 +144,12 @@ void Processor::processLegacyProtocolCustom(
   } else if (custom->Is4CDP()) {
     const auto cdp = custom->AsCDP();
     if (cdp->client_id_ == client_id_) {
-      processMessage("CDP", cdp->target_id_, cdp->message_);
+      if (cdp->target_id_ > 0 && message_handler_) {
+        message_handler_->OnLegacyCDPMessage(connection_, cdp->target_id_,
+                                             cdp->message_);
+      } else if (cdp->target_id_ == protocol::kGlobalTargetId) {
+        processMessage("CDP", cdp->target_id_, cdp->message_);
+      }
     }
   } else if (custom->Is4D2RStopAtEntry()) {
     if (custom->client_id_ == client_id_) {
