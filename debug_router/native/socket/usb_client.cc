@@ -84,17 +84,12 @@ void UsbClient::NotifyErrorOnce(int32_t code, const std::string &message) {
 
 void UsbClient::NotifyCloseOnce(int32_t code, const std::string &reason) {
   bool expected = false;
-  // First gate ensures only one path can attempt close delivery. The
-  // subsequent is_connected_ exchange keeps the pre-open case silent, which is
-  // required for Stop/Close-before-open races.
   if (!closed_reported_.compare_exchange_strong(expected, true,
                                                 std::memory_order_acq_rel,
                                                 std::memory_order_acquire)) {
     return;
   }
-  if (!is_connected_.exchange(false, std::memory_order_relaxed)) {
-    return;
-  }
+  // SocketServer also needs to release clients that close before OnOpen.
   if (listener_) {
     listener_->OnClose(shared_from_this(), code, reason);
   }
@@ -279,7 +274,6 @@ void UsbClient::ReadMessage() {
     if (isFirst) {
       LOGI("UsbClient: handle first frame.");
       if (listener_) {
-        is_connected_.store(true, std::memory_order_relaxed);
         listener_->OnOpen(shared_from_this(), ConnectionStatus::kConnected,
                           "Init Success!");
       }

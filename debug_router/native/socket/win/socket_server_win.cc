@@ -7,8 +7,6 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
-#include <mutex>
-
 #include "debug_router/native/core/util.h"
 #include "debug_router/native/log/logging.h"
 
@@ -80,28 +78,15 @@ int32_t SocketServerWin::InitSocket() {
 
 void SocketServerWin::Start(SocketType socket_fd) {
   LOGI("server socket:" << socket_fd);
-  SocketType accept_socket_fd = accept(socket_fd, NULL, NULL);
+  SocketType accept_socket_fd = accept(socket_fd, nullptr, nullptr);
   if (accept_socket_fd == kInvalidSocket) {
     Close();
     LOGE("accept socket error:" << GetErrorMessage());
     NotifyInit(GetErrorMessage(), "accept socket error");
     return;
   }
-  std::shared_ptr<UsbClient> old_client;
-  auto new_client = std::make_shared<UsbClient>(accept_socket_fd);
-  {
-    std::lock_guard<std::mutex> lock(client_lock_);
-    old_client = temp_usb_client_;
-    temp_usb_client_ = new_client;
-  }
-  if (old_client) {
-    LOGI("close last connector, destroy temp_usb_client_.");
-    ScheduleClientStop(old_client);
-  }
-  std::shared_ptr<ClientListener> listener =
-      std::make_shared<ClientListener>(shared_from_this());
-  new_client->Init();
-  new_client->StartUp(listener);
+  LOGI("accept usbclient socket:" << accept_socket_fd);
+  AcceptClient(accept_socket_fd);
 }
 
 void SocketServerWin::CloseSocket(SocketType socket_fd) {

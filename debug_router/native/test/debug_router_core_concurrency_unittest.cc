@@ -2,6 +2,7 @@
 // Licensed under the Apache License Version 2.0 that can be found in the
 // LICENSE file in the root directory of this source tree.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -11,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -22,7 +24,9 @@
 #include "debug_router/native/core/debug_router_target_handler.h"
 #include "debug_router/native/core/native_target.h"
 #include "debug_router/native/processor/message_handler.h"
+#include "debug_router/native/protocol/protocol.h"
 #include "debug_router/native/socket/socket_server_type.h"
+#include "debug_router/native/test/loopback_tcp_client.h"
 #include "debug_router/native/thread/debug_router_executor.h"
 #include "gtest/gtest.h"
 #include "json/reader.h"
@@ -42,8 +46,13 @@ class TestTransceiver final : public MessageTransceiver {
     disconnect_count_.fetch_add(1, std::memory_order_relaxed);
   }
   void Send(const std::string& data) override {
-    std::lock_guard<std::mutex> lock(mutex_);
-    sent_messages_.push_back(data);
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      sent_messages_.push_back(data);
+    }
+    if (on_send) {
+      on_send(data);
+    }
   }
   std::string GetRoomId() const override { return room_id_; }
   ConnectionType GetType() override { return type_; }
@@ -62,6 +71,8 @@ class TestTransceiver final : public MessageTransceiver {
     return disconnect_count_.load(std::memory_order_relaxed);
   }
 
+  std::function<void(const std::string&)> on_send;
+
  private:
   ConnectionType type_;
   std::string room_id_;
@@ -74,14 +85,21 @@ class RecordingGlobalHandler final : public DebugRouterGlobalHandler {
  public:
   void OpenCard(const std::string& url) override {}
   void OnMessage(const std::string& message, const std::string& type) override {
-    std::lock_guard<std::mutex> lock(mutex_);
-    messages_.emplace_back(type, message);
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      messages_.emplace_back(type, message);
+    }
+    if (on_message) {
+      on_message(message);
+    }
   }
 
   std::vector<std::pair<std::string, std::string>> Messages() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return messages_;
   }
+
+  std::function<void(const std::string&)> on_message;
 
  private:
   mutable std::mutex mutex_;
@@ -152,21 +170,30 @@ class RecordingNativeTarget final : public NativeTarget {
   std::vector<std::pair<std::string, std::string>> messages_;
 };
 
-class RecordingSessionHandler final : public DebugRouterSessionHandler {
+class RecordingSessionHandler final : public DebugSessionHandler {
  public:
+  using Message = std::tuple<int32_t, std::string, std::string>;
+
   bool OnCreateSession(int32_t target_id, int32_t session_id) override {
     creations.emplace_back(target_id, session_id);
     return on_create();
   }
   void OnDestroySession(int32_t session_id) override {
     destructions.push_back(session_id);
+    if (on_destroy) {
+      on_destroy(session_id);
+    }
   }
-  void OnSessionMessage(int32_t, const std::string&,
-                        const std::string&) override {}
+  void OnMessage(int32_t session_id, const std::string& type,
+                 const std::string& message) override {
+    messages.emplace_back(session_id, type, message);
+  }
 
   std::function<bool()> on_create = [] { return true; };
+  std::function<void(int32_t)> on_destroy;
   std::vector<std::pair<int32_t, int32_t>> creations;
   std::vector<int32_t> destructions;
+  std::vector<Message> messages;
 };
 
 Json::Value ParseJson(const std::string& text) {
@@ -186,11 +213,11 @@ std::string MakeInitJson(uint32_t client_id,
   return Json::FastWriter().write(root);
 }
 
-std::string MakeCdpJson(uint32_t client_id, int target_id,
+std::string MakeCdpJson(uint32_t client_id, int wire_id,
                         const std::string& message) {
   Json::Value payload(Json::objectValue);
   payload["client_id"] = client_id;
-  payload["session_id"] = target_id;
+  payload["session_id"] = wire_id;
   payload["message"] = message;
 
   Json::Value data(Json::objectValue);
@@ -204,10 +231,23 @@ std::string MakeCdpJson(uint32_t client_id, int target_id,
   return Json::FastWriter().write(root);
 }
 
+std::string MakeDestroySessionJson(uint32_t client_id, int32_t session_id) {
+  Json::Value root;
+  root["event"] = "Customized";
+  auto& data = root["data"];
+  data["type"] = "DestroySession";
+  data["sender"] = 1;
+  data["data"]["client_id"] = client_id;
+  data["data"]["session_id"] = session_id;
+  return Json::FastWriter().write(root);
+}
+
 void RunOnExecutor(std::function<void()> task) {
   auto done = std::make_shared<std::packaged_task<void()>>(std::move(task));
   auto future = done->get_future();
   thread::DebugRouterExecutor::GetInstance().Post([done]() { (*done)(); });
+  ASSERT_EQ(future.wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
   future.get();
 }
 
@@ -331,7 +371,6 @@ class DebugRouterCoreConcurrencyTest : public ::testing::Test {
   void TearDown() override { ResetState(); }
 
   void ResetState() {
-    core_->SetSessionHandler(nullptr);
     core_->SetReportDelegate(nullptr);
     decltype(core_->global_handler_map_) global_handlers;
     decltype(core_->target_handler_map_) target_handlers;
@@ -354,9 +393,10 @@ class DebugRouterCoreConcurrencyTest : public ::testing::Test {
     core_->enable_all_targets_.store(false, std::memory_order_relaxed);
     core_->debug_channel_enabled_.store(false, std::memory_order_relaxed);
     RunOnExecutor([this] {
+      core_->transport_manager_.DisconnectAll();
       core_->connections_.clear();
-      core_->current_transceiver_.reset();
       core_->sessions_.clear();
+      core_->debug_session_handler_.reset();
       core_->active_connection_count_ = 0;
       core_->next_session_id_ = 1;
       core_->UpdateServerState();
@@ -410,13 +450,18 @@ class DebugRouterCoreConcurrencyTest : public ::testing::Test {
     RunOnExecutor([&] { core_->OnMessage(message, conn); });
   }
 
-  std::shared_ptr<TestTransceiver> OpenSessionConnection(
-      uint32_t client_id = 101) {
+  std::shared_ptr<TestTransceiver> OpenConnection(uint32_t client_id,
+                                                  const char* version) {
     auto conn = std::make_shared<TestTransceiver>();
     Open(conn);
-    Receive(MakeInitJson(client_id, "connector_1_0"), conn);
+    Receive(MakeInitJson(client_id, version), conn);
     conn->ClearSentMessages();
     return conn;
+  }
+
+  std::shared_ptr<TestTransceiver> OpenSessionConnection(
+      uint32_t client_id = 101) {
+    return OpenConnection(client_id, "connector_1_0");
   }
 
   Json::Value CreateSession(const std::shared_ptr<TestTransceiver>& conn,
@@ -438,7 +483,7 @@ class DebugRouterCoreConcurrencyTest : public ::testing::Test {
       ADD_FAILURE() << "no reply to " << request_id;
       return {};
     }
-    // Pull() in a handler can send a SessionList before the creation reply.
+    // Pull() in a handler can send a TargetList before the creation reply.
     const auto reply = ParseJson(messages.back());
     EXPECT_EQ(reply["event"], "Customized");
     EXPECT_EQ(reply["data"]["type"], "SessionCreated");
@@ -457,7 +502,6 @@ class DebugRouterCoreConcurrencyTest : public ::testing::Test {
       ASSERT_NE(it, core_->sessions_.end());
       EXPECT_EQ(it->second.connection, conn);
       EXPECT_EQ(it->second.target_id, target_id);
-      EXPECT_FALSE(it->second.is_legacy);
     });
   }
 
@@ -465,8 +509,61 @@ class DebugRouterCoreConcurrencyTest : public ::testing::Test {
     EXPECT_EQ(reply["session_id"], Json::Value(-1));
     EXPECT_EQ(reply["error"]["code"], Json::Value(-1));
     EXPECT_EQ(reply["error"]["message"], error);
-    EXPECT_EQ(core_->SessionCountForTest(), 0u);
+    RunOnExecutor([&] {
+      for (const auto& [sid, route] : core_->sessions_) {
+        EXPECT_EQ(route.target_id, protocol::kGlobalTargetId);
+      }
+    });
   }
+
+  int32_t OpenSession(const std::shared_ptr<TestTransceiver>& conn,
+                      int32_t target, uint32_t client_id = 101) {
+    const auto reply = CreateSession(conn, target, "create", client_id);
+    EXPECT_FALSE(reply.isMember("error"));
+    const auto id = reply["session_id"].asInt();
+    EXPECT_GT(id, 0);
+    conn->ClearSentMessages();
+    return id;
+  }
+
+  void ExpectSessionMessage(const std::shared_ptr<TestTransceiver>& conn,
+                            uint32_t client_id, int32_t session_id,
+                            const char* type, const Json::Value& message) {
+    const auto messages = conn->SentMessages();
+    ASSERT_EQ(messages.size(), 1u);
+    const auto envelope = ParseJson(messages.front());
+    EXPECT_EQ(envelope["event"], "Customized");
+    const auto& data = envelope["data"];
+    EXPECT_EQ(data["type"], type);
+    EXPECT_EQ(data["sender"].asUInt(), client_id);
+    EXPECT_EQ(data["data"]["client_id"].asUInt(), client_id);
+    EXPECT_EQ(data["data"]["session_id"], Json::Value(session_id));
+    EXPECT_FALSE(data["data"].isMember("target_id"));
+    if (message.isNull()) {
+      EXPECT_FALSE(data["data"].isMember("message"));
+    } else {
+      EXPECT_EQ(data["data"]["message"], message);
+    }
+  }
+
+#if ENABLE_MESSAGE_IMPL && !defined(_WIN32)
+  std::unique_ptr<test::LoopbackTcpClient> ConnectUsb(
+      uint32_t client_id = 101) {
+    core_->EnableDebugChannel();
+    DrainExecutor();
+    std::unique_ptr<test::LoopbackTcpClient> peer;
+    EXPECT_TRUE(test::PollUntil([&] {
+      peer = std::make_unique<test::LoopbackTcpClient>(core_->GetUSBPort());
+      return peer->IsValid();
+    }));
+    EXPECT_TRUE(peer->Send(MakeInitJson(client_id, "connector_1_0")));
+    std::string message;
+    EXPECT_TRUE(peer->Read(message));
+    EXPECT_EQ(ParseJson(message)["event"], "Register");
+    DrainExecutor();
+    return peer;
+  }
+#endif
 
   DebugRouterCore* core_;
 };
@@ -477,7 +574,7 @@ TEST_F(DebugRouterCoreConcurrencyTest,
   const int32_t target =
       core_->Plug(std::make_shared<RecordingNativeTarget>("LynxView", "page"));
   auto handler = std::make_shared<RecordingSessionHandler>();
-  core_->SetSessionHandler(handler);
+  core_->SetDebugSessionHandler(handler);
   auto first = OpenSessionConnection();
   auto second = OpenSessionConnection();
 
@@ -493,11 +590,13 @@ TEST_F(DebugRouterCoreConcurrencyTest,
   EXPECT_GT(id_b, id_a);
   ExpectSessionRoute(id_a, first, target);
   ExpectSessionRoute(id_b, second, target);
-  ASSERT_EQ(handler->creations.size(), 2u);
-  EXPECT_EQ(handler->creations[0], std::make_pair(target, id_a));
-  EXPECT_EQ(handler->creations[1], std::make_pair(target, id_b));
+  ASSERT_EQ(handler->creations.size(), 4u);
+  EXPECT_EQ(handler->creations[0].first, protocol::kGlobalTargetId);
+  EXPECT_EQ(handler->creations[1].first, protocol::kGlobalTargetId);
+  EXPECT_EQ(handler->creations[2], std::make_pair(target, id_a));
+  EXPECT_EQ(handler->creations[3], std::make_pair(target, id_b));
   EXPECT_TRUE(handler->destructions.empty());
-  EXPECT_EQ(core_->SessionCountForTest(), 2u);
+  EXPECT_EQ(core_->SessionCountForTest(), 4u);
 }
 
 TEST_F(DebugRouterCoreConcurrencyTest,
@@ -505,19 +604,26 @@ TEST_F(DebugRouterCoreConcurrencyTest,
   const int32_t target =
       core_->Plug(std::make_shared<RecordingNativeTarget>("LynxView", "page"));
   auto conn = OpenSessionConnection();
-  auto handler = std::make_shared<RecordingSessionHandler>();
-  core_->SetSessionHandler(handler);
-  ExpectSessionFailure(CreateSession(conn, -1, "missing"), "target not found");
+  ExpectSessionFailure(CreateSession(conn, -1, "global"),
+                       "global target does not support explicit session");
+  ExpectSessionFailure(CreateSession(conn, 9999, "missing"),
+                       "target not found");
   ExpectSessionFailure(CreateSession(conn, target, "inactive"),
                        "target not active");
-  EXPECT_TRUE(handler->creations.empty());
 
   core_->EnableSingleTarget(target);
   DrainExecutor();
-  core_->SetSessionHandler(nullptr);
   ExpectSessionFailure(CreateSession(conn, target, "no-handler"),
                        "session handler not registered");
-  core_->SetSessionHandler(handler);
+
+  auto handler = std::make_shared<RecordingSessionHandler>();
+  core_->SetDebugSessionHandler(handler);
+  DrainExecutor();
+  ASSERT_EQ(handler->creations.size(), 1u);
+  EXPECT_EQ(handler->creations[0].first, protocol::kGlobalTargetId);
+  handler->creations.clear();
+  handler->destructions.clear();
+
   handler->on_create = [] { return false; };
   ExpectSessionFailure(CreateSession(conn, target, "rejected"),
                        "create session rejected");
@@ -532,34 +638,584 @@ TEST_F(DebugRouterCoreConcurrencyTest,
   ExpectSessionRoute(session_id, conn, target);
 }
 
-TEST_F(DebugRouterCoreConcurrencyTest,
-       RollsBackCreationAfterConnectionCloseOrTargetPull) {
-  for (bool close_connection : {true, false}) {
-    SCOPED_TRACE(close_connection ? "close connection" : "pull target");
-    const int32_t target = core_->Plug(
-        std::make_shared<RecordingNativeTarget>("LynxView", "page"));
-    core_->EnableSingleTarget(target);
-    DrainExecutor();
-    auto conn = OpenSessionConnection();
-    auto handler = std::make_shared<RecordingSessionHandler>();
-    handler->on_create = [&, this] {
-      EXPECT_EQ(core_->SessionCountForTest(), 0u);
-      if (close_connection) {
-        core_->OnClosed(conn);
-      } else {
-        core_->Pull(target);
-      }
-      return true;
-    };
-    core_->SetSessionHandler(handler);
-    ExpectSessionFailure(CreateSession(conn, target, "rollback"),
-                         "connection or target closed");
-    ASSERT_EQ(handler->creations.size(), 1u);
-    const auto [target_id, session_id] = handler->creations.front();
-    EXPECT_EQ(target_id, target);
-    EXPECT_GT(session_id, 0);
-    EXPECT_EQ(handler->destructions, std::vector<int32_t>{session_id});
+TEST_F(DebugRouterCoreConcurrencyTest, RollsBackCreationAfterTargetPull) {
+  const int32_t target =
+      core_->Plug(std::make_shared<RecordingNativeTarget>("LynxView", "page"));
+  core_->EnableSingleTarget(target);
+  DrainExecutor();
+  auto conn = OpenSessionConnection();
+  auto handler = std::make_shared<RecordingSessionHandler>();
+  core_->SetDebugSessionHandler(handler);
+  DrainExecutor();
+  ASSERT_EQ(handler->creations.size(), 1u);
+  const int32_t global_sid = handler->creations.front().second;
+  handler->creations.clear();
+  handler->on_create = [&, this] {
+    EXPECT_EQ(core_->SessionCountForTest(), 1u);
+    core_->Pull(target);
+    return true;
+  };
+  ExpectSessionFailure(CreateSession(conn, target, "rollback"),
+                       "target closed");
+  ASSERT_EQ(handler->creations.size(), 1u);
+  const auto [target_id, session_id] = handler->creations.front();
+  EXPECT_EQ(target_id, target);
+  EXPECT_GT(session_id, 0);
+  Receive(MakeDestroySessionJson(101, session_id), conn);
+  Close(conn);
+  const std::vector<int32_t> expected{global_sid, session_id};
+  EXPECT_TRUE(std::is_permutation(expected.begin(), expected.end(),
+                                  handler->destructions.begin(),
+                                  handler->destructions.end()));
+}
+
+TEST_F(DebugRouterCoreConcurrencyTest, RoutesCdpBySessionAndConnection) {
+  core_->EnableAllTargets();
+  auto native_target =
+      std::make_shared<RecordingNativeTarget>("LynxView", "page");
+  const int32_t target = core_->Plug(native_target);
+  auto handler = std::make_shared<RecordingSessionHandler>();
+  core_->SetDebugSessionHandler(handler);
+  auto a = OpenSessionConnection(101);
+  auto b = OpenSessionConnection(202);
+  const auto id_a = OpenSession(a, target, 101);
+  const auto id_b = OpenSession(b, target, 202);
+  const std::string command_a = R"({"id":7,"method":"Runtime.enable"})";
+  const std::string command_b = R"({"id":7,"method":"Debugger.enable"})";
+  Receive(MakeCdpJson(101, id_a, command_a), a);
+  Receive(MakeCdpJson(202, id_b, command_b), b);
+  Receive(MakeCdpJson(101, id_b, command_a), a);
+  EXPECT_EQ(handler->messages,
+            (std::vector<RecordingSessionHandler::Message>{
+                {id_a, "CDP", command_a}, {id_b, "CDP", command_b}}));
+  EXPECT_TRUE(native_target->Messages().empty());
+
+  const std::string reply_a = R"({"id":7,"result":{"from":"a"}})";
+  const std::string reply_b = R"({"id":7,"result":{"from":"b"}})";
+  RunOnExecutor([&] {
+    core_->SendSessionDataAsync(id_a, "CDP", reply_a);
+    EXPECT_TRUE(a->SentMessages().empty());
+    core_->SendSessionDataAsync(id_b, "CDP", reply_b, true);
+    EXPECT_TRUE(b->SentMessages().empty());
+  });
+  core_->SendSessionDataAsync(9999, "CDP", "unknown");
+  core_->SendSessionDataAsync(0, "CDP", "invalid");
+  core_->SendSessionDataAsync(-1, "CDP", "invalid");
+  DrainExecutor();
+  ExpectSessionMessage(a, 101, id_a, "CDP", Json::Value(reply_a));
+  ExpectSessionMessage(b, 202, id_b, "CDP", ParseJson(reply_b));
+  EXPECT_FALSE(ParseJson(a->SentMessages().front()).isMember("mark"));
+  EXPECT_FALSE(ParseJson(b->SentMessages().front()).isMember("mark"));
+
+  Receive(MakeDestroySessionJson(101, id_a), a);
+  a->ClearSentMessages();
+  b->ClearSentMessages();
+  core_->SendSessionDataAsync(id_a, "CDP", "expired");
+  DrainExecutor();
+  EXPECT_TRUE(a->SentMessages().empty());
+  EXPECT_TRUE(b->SentMessages().empty());
+}
+
+TEST_F(DebugRouterCoreConcurrencyTest, EncodesExtensionTargetForEachProtocol) {
+  core_->EnableAllTargets();
+  const auto target =
+      core_->Plug(std::make_shared<RecordingNativeTarget>("LynxView", "page"));
+  auto modern = OpenSessionConnection(101);
+  auto legacy = OpenConnection(202, nullptr);
+  core_->SendData("payload", "xdb_jsb", target, 7, false);
+  DrainExecutor();
+  ExpectSessionMessage(legacy, 202, target, "xdb_jsb", "payload");
+  ASSERT_EQ(legacy->SentMessages().size(), 1u);
+  EXPECT_EQ(ParseJson(legacy->SentMessages().front())["mark"], Json::Value(7));
+  const auto messages = modern->SentMessages();
+  ASSERT_EQ(messages.size(), 1u);
+  const auto envelope = ParseJson(messages.front());
+  EXPECT_FALSE(envelope.isMember("mark"));
+  const auto data = envelope["data"];
+  EXPECT_EQ(data["type"], "xdb_jsb");
+  EXPECT_EQ(data["sender"].asUInt(), 101u);
+  EXPECT_EQ(data["data"]["client_id"].asUInt(), 101u);
+  EXPECT_EQ(data["data"]["target_id"].asInt(), target);
+  EXPECT_FALSE(data["data"].isMember("session_id"));
+  EXPECT_EQ(data["data"]["message"], "payload");
+
+  modern->ClearSentMessages();
+  legacy->ClearSentMessages();
+  RunOnExecutor([&] {
+    core_->SendDataAsync("broadcast", "xdb_jsb", -1, 8, false);
+    EXPECT_TRUE(modern->SentMessages().empty());
+    EXPECT_TRUE(legacy->SentMessages().empty());
+    core_->SendData("true", "R2DStopAtEntry", -1, 9, false);
+  });
+  DrainExecutor();
+  for (const auto& conn : {modern, legacy}) {
+    const auto frames = conn->SentMessages();
+    ASSERT_EQ(frames.size(), 2u);
+    const auto stop = ParseJson(frames[0]);
+    EXPECT_EQ(stop["data"]["type"], "R2DStopAtEntry");
+    EXPECT_EQ(stop["data"]["data"], Json::Value(true));
+    EXPECT_EQ(stop["mark"], Json::Value(9));
+    const auto extension = ParseJson(frames[1]);
+    EXPECT_EQ(extension["data"]["type"], "xdb_jsb");
+    EXPECT_EQ(extension["data"]["data"]["session_id"], Json::Value(-1));
+    EXPECT_FALSE(extension["data"]["data"].isMember("target_id"));
+    EXPECT_EQ(extension["data"]["data"]["message"], "broadcast");
+    EXPECT_EQ(extension["mark"], Json::Value(8));
   }
+}
+
+TEST_F(DebugRouterCoreConcurrencyTest, RoutesNonCdpExtensionsByTargetId) {
+  core_->EnableAllTargets();
+  auto native = std::make_shared<RecordingNativeTarget>("LynxView", "page");
+  const auto target = core_->Plug(native);
+  auto handler = std::make_shared<RecordingSessionHandler>();
+  core_->SetDebugSessionHandler(handler);
+  auto conn = OpenSessionConnection(101);
+  const auto session_id = OpenSession(conn, target);
+
+  auto message = ParseJson(MakeCdpJson(101, session_id, "settings"));
+  message["data"]["type"] = "xdb_jsb";
+  Receive(message.toStyledString(), conn);
+  EXPECT_TRUE(handler->messages.empty());
+  EXPECT_TRUE(native->Messages().empty());
+
+  message["data"]["data"].removeMember("session_id");
+  message["data"]["data"]["target_id"] = target;
+  Receive(message.toStyledString(), conn);
+  EXPECT_TRUE(handler->messages.empty());
+  EXPECT_EQ(native->Messages(),
+            (std::vector<std::pair<std::string, std::string>>{
+                {"xdb_jsb", "settings"}}));
+}
+
+TEST_F(DebugRouterCoreConcurrencyTest, DestroysOnlyTheOwningSessionsRoute) {
+  core_->EnableAllTargets();
+  const auto target =
+      core_->Plug(std::make_shared<RecordingNativeTarget>("LynxView", "page"));
+  auto handler = std::make_shared<RecordingSessionHandler>();
+  core_->SetDebugSessionHandler(handler);
+  auto a = OpenSessionConnection(101);
+  auto b = OpenSessionConnection(202);
+  const auto id_a = OpenSession(a, target, 101);
+  const auto id_b = OpenSession(b, target, 202);
+  const auto destroy_a = MakeDestroySessionJson(101, id_a);
+
+  Receive(MakeDestroySessionJson(202, id_a), b);
+  EXPECT_EQ(core_->SessionCountForTest(), 4u);
+  EXPECT_TRUE(handler->destructions.empty());
+  EXPECT_TRUE(a->SentMessages().empty());
+  EXPECT_TRUE(b->SentMessages().empty());
+
+  a->on_send = [&](const auto&) {
+    EXPECT_EQ(core_->SessionCountForTest(), 3u);
+    EXPECT_TRUE(handler->destructions.empty());
+  };
+  handler->on_destroy = [&](int32_t id) {
+    EXPECT_EQ(id, id_a);
+    EXPECT_EQ(core_->SessionCountForTest(), 3u);
+    ExpectSessionMessage(a, 101, id_a, "SessionDestroyed", {});
+  };
+  Receive(destroy_a, a);
+  Receive(destroy_a, a);
+  handler->on_destroy = nullptr;
+  a->on_send = nullptr;
+  ExpectSessionMessage(a, 101, id_a, "SessionDestroyed", {});
+  EXPECT_EQ(handler->destructions, std::vector<int32_t>{id_a});
+  EXPECT_TRUE(b->SentMessages().empty());
+
+  const std::string command = R"({"id":1,"method":"Runtime.enable"})";
+  Receive(MakeCdpJson(101, id_a, command), a);
+  Receive(MakeCdpJson(202, id_b, command), b);
+  EXPECT_EQ(
+      handler->messages,
+      (std::vector<RecordingSessionHandler::Message>{{id_b, "CDP", command}}));
+  core_->SendSessionDataAsync(id_b, "CDP", "survives");
+  DrainExecutor();
+  ExpectSessionMessage(b, 202, id_b, "CDP", "survives");
+}
+
+TEST_F(DebugRouterCoreConcurrencyTest,
+       RevokesSessionsBeforeReportingDisconnectedWithoutWireEvents) {
+  for (const std::string operation : {"close", "failure"}) {
+    SCOPED_TRACE(operation);
+    ResetState();
+    core_->EnableAllTargets();
+    const auto target = core_->Plug(
+        std::make_shared<RecordingNativeTarget>("LynxView", "page"));
+    auto handler = std::make_shared<RecordingSessionHandler>();
+    core_->SetDebugSessionHandler(handler);
+    auto a = OpenSessionConnection(101);
+    auto b = OpenSessionConnection(202);
+    ASSERT_EQ(handler->creations.size(), 2u);
+    const int32_t global_a = handler->creations[0].second;
+    const int32_t global_b = handler->creations[1].second;
+    const auto id_a1 = OpenSession(a, target, 101);
+    const auto id_a2 = OpenSession(a, target, 101);
+    const auto id_b = OpenSession(b, target, 202);
+    const std::vector<int32_t> all_ids{global_a, global_b, id_a1, id_a2, id_b};
+    auto global = std::make_shared<RecordingGlobalHandler>();
+    global->on_message = [&](const auto& message) {
+      const auto state = ParseJson(message);
+      EXPECT_EQ(state["method"], "DebugRouter.State");
+      EXPECT_EQ(state["params"]["ConnectState"].asInt(), 0);
+      EXPECT_TRUE(std::is_permutation(all_ids.begin(), all_ids.end(),
+                                      handler->destructions.begin(),
+                                      handler->destructions.end()));
+    };
+    core_->AddGlobalHandler(global);
+
+    const auto terminate = [&](const auto& conn) {
+      if (operation == "close") {
+        Close(conn);
+      } else {
+        RunOnExecutor([&] { core_->OnFailure(conn, "network failure", -1); });
+      }
+    };
+    terminate(a);
+    const std::vector<int32_t> a_ids{global_a, id_a1, id_a2};
+    EXPECT_TRUE(std::is_permutation(a_ids.begin(), a_ids.end(),
+                                    handler->destructions.begin(),
+                                    handler->destructions.end()));
+    EXPECT_TRUE(global->Messages().empty());
+    EXPECT_TRUE(core_->IsConnected());
+    EXPECT_EQ(core_->SessionCountForTest(), 2u);
+    EXPECT_TRUE(a->SentMessages().empty());
+    EXPECT_TRUE(b->SentMessages().empty());
+    core_->SendSessionDataAsync(id_b, "CDP", "survives");
+    DrainExecutor();
+    ExpectSessionMessage(b, 202, id_b, "CDP", "survives");
+    b->ClearSentMessages();
+    terminate(b);
+    DrainExecutor();
+
+    EXPECT_EQ(global->Messages().size(), 1u);
+    EXPECT_TRUE(std::is_permutation(all_ids.begin(), all_ids.end(),
+                                    handler->destructions.begin(),
+                                    handler->destructions.end()));
+    EXPECT_EQ(core_->SessionCountForTest(), 0u);
+    EXPECT_FALSE(core_->IsConnected());
+    EXPECT_TRUE(a->SentMessages().empty());
+    EXPECT_TRUE(b->SentMessages().empty());
+  }
+}
+
+TEST_F(DebugRouterCoreConcurrencyTest,
+       PullNotifiesAllFrontendsBeforeTargetListAndBackend) {
+  const auto plug = [&](const char* url) {
+    return core_->Plug(
+        std::make_shared<RecordingNativeTarget>("LynxView", url));
+  };
+  const auto pulled = plug("pulled");
+  const auto survivor = plug("survivor");
+  const auto inactive = plug("inactive");
+  core_->EnableSingleTarget(pulled);
+  core_->EnableSingleTarget(survivor);
+  DrainExecutor();
+
+  auto handler = std::make_shared<RecordingSessionHandler>();
+  core_->SetDebugSessionHandler(handler);
+  auto a = OpenSessionConnection(101);
+  auto b = OpenSessionConnection(202);
+  const auto id_a1 = OpenSession(a, pulled, 101);
+  const auto id_a2 = OpenSession(a, pulled, 101);
+  const auto id_b = OpenSession(b, pulled, 202);
+  const auto id_survivor = OpenSession(b, survivor, 202);
+
+  auto legacy = OpenConnection(303, nullptr);
+
+  std::vector<std::string> order;
+  std::unordered_map<int32_t, uint32_t> destroyed_by_client;
+  const auto on_send = [&](uint32_t client_id, const std::string& raw) {
+    const auto data = ParseJson(raw)["data"];
+    EXPECT_EQ(data["sender"].asUInt(), client_id);
+    const auto type = data["type"].asString();
+    order.push_back(type);
+    const auto& payload = data["data"];
+    EXPECT_TRUE(handler->destructions.empty());
+    if (type == "TargetList" || type == "SessionList") {
+      const bool is_legacy = client_id == 303;
+      EXPECT_EQ(type, is_legacy ? "SessionList" : "TargetList");
+      EXPECT_EQ(data.isMember("signature"), is_legacy);
+      ASSERT_EQ(payload.size(), 1u);
+      EXPECT_EQ(payload[0].size(), 3u);
+      EXPECT_EQ(payload[0][is_legacy ? "session_id" : "target_id"].asInt(),
+                survivor);
+    } else {
+      EXPECT_EQ(type, "SessionDestroyed");
+      EXPECT_EQ(payload["client_id"].asUInt(), client_id);
+      EXPECT_TRUE(
+          destroyed_by_client.emplace(payload["session_id"].asInt(), client_id)
+              .second);
+    }
+  };
+  a->on_send = [&](const auto& raw) { on_send(101, raw); };
+  b->on_send = [&](const auto& raw) { on_send(202, raw); };
+  legacy->on_send = [&](const auto& raw) { on_send(303, raw); };
+  handler->on_destroy = [&](int32_t) {
+    EXPECT_EQ(core_->SessionCountForTest(), 4u);
+    EXPECT_GE(order.size(), 6u);
+    order.emplace_back("backend");
+  };
+  core_->Pull(pulled);
+  DrainExecutor();
+  handler->on_destroy = nullptr;
+  ASSERT_EQ(order.size(), 9u);
+  EXPECT_EQ((std::vector<std::string>(order.begin(), order.begin() + 3)),
+            (std::vector<std::string>{"SessionDestroyed", "SessionDestroyed",
+                                      "SessionDestroyed"}));
+  const std::vector<std::string> lists{"TargetList", "TargetList",
+                                       "SessionList"};
+  EXPECT_TRUE(std::is_permutation(lists.begin(), lists.end(), order.begin() + 3,
+                                  order.begin() + 6));
+  EXPECT_EQ((std::vector<std::string>(order.begin() + 6, order.end())),
+            (std::vector<std::string>{"backend", "backend", "backend"}));
+  EXPECT_EQ(legacy->SentMessages().size(), 1u);
+  EXPECT_EQ(a->SentMessages().size(), 3u);
+  EXPECT_EQ(b->SentMessages().size(), 2u);
+  EXPECT_EQ(destroyed_by_client, (std::unordered_map<int32_t, uint32_t>{
+                                     {id_a1, 101}, {id_a2, 101}, {id_b, 202}}));
+  const std::vector<int32_t> pulled_ids{id_a1, id_a2, id_b};
+  EXPECT_TRUE(std::is_permutation(pulled_ids.begin(), pulled_ids.end(),
+                                  handler->destructions.begin(),
+                                  handler->destructions.end()));
+  a->on_send = b->on_send = legacy->on_send = nullptr;
+  a->ClearSentMessages();
+  b->ClearSentMessages();
+  legacy->ClearSentMessages();
+
+  core_->Pull(inactive);
+  DrainExecutor();
+  EXPECT_TRUE(a->SentMessages().empty());
+  EXPECT_TRUE(b->SentMessages().empty());
+  EXPECT_TRUE(legacy->SentMessages().empty());
+  ExpectSessionRoute(id_survivor, b, survivor);
+  core_->SendSessionDataAsync(id_survivor, "CDP", "survives");
+  DrainExecutor();
+  ExpectSessionMessage(b, 202, id_survivor, "CDP", "survives");
+}
+
+TEST_F(DebugRouterCoreConcurrencyTest, SessionRevocationAllowsBackendReentry) {
+  core_->EnableAllTargets();
+  const auto target =
+      core_->Plug(std::make_shared<RecordingNativeTarget>("LynxView", "page"));
+  auto handler = std::make_shared<RecordingSessionHandler>();
+  core_->SetDebugSessionHandler(handler);
+  auto a = OpenSessionConnection(101);
+  const auto id_a = OpenSession(a, target);
+  handler->on_destroy = [this](int32_t id) {
+    core_->SendSessionDataAsync(id, "CDP", "already revoked");
+  };
+  Receive(MakeDestroySessionJson(101, id_a), a);
+  DrainExecutor();
+  EXPECT_TRUE(core_->IsConnected());
+  EXPECT_EQ(handler->destructions, std::vector<int32_t>{id_a});
+  ExpectSessionMessage(a, 101, id_a, "SessionDestroyed", {});
+
+#if ENABLE_MESSAGE_IMPL && !defined(_WIN32)
+  auto first = ConnectUsb(202);
+  auto second = ConnectUsb(303);
+  ASSERT_EQ(handler->creations.size(), 4u);
+  const int32_t global_a = handler->creations.front().second;
+  std::vector<int32_t> expected{global_a, id_a, handler->creations[2].second,
+                                handler->creations[3].second};
+  for (const auto& [peer, client_id] :
+       {std::make_pair(first.get(), 202), std::make_pair(second.get(), 303)}) {
+    Json::Value request;
+    request["event"] = "Customized";
+    auto& data = request["data"];
+    data["type"] = "CreateSession";
+    data["sender"] = 1;
+    data["data"]["client_id"] = client_id;
+    data["data"]["target_id"] = target;
+    ASSERT_TRUE(peer->Send(request.toStyledString()));
+    std::string reply;
+    ASSERT_TRUE(peer->Read(reply));
+    const auto created = ParseJson(reply)["data"];
+    ASSERT_EQ(created["type"], "SessionCreated");
+    const auto sid = created["data"]["session_id"].asInt();
+    ASSERT_GT(sid, 0);
+    expected.push_back(sid);
+  }
+
+  auto global = std::make_shared<RecordingGlobalHandler>();
+  core_->AddGlobalHandler(global);
+  handler->on_destroy = [this, global_a](int32_t id) {
+    if (id == global_a) {
+      core_->Disconnect();
+    }
+  };
+  Close(a);
+  DrainExecutor();
+  EXPECT_TRUE(first->WaitForClose());
+  EXPECT_TRUE(second->WaitForClose());
+  EXPECT_TRUE(std::is_permutation(expected.begin(), expected.end(),
+                                  handler->destructions.begin(),
+                                  handler->destructions.end()));
+  EXPECT_EQ(core_->SessionCountForTest(), 0u);
+  EXPECT_FALSE(core_->IsConnected());
+  const auto states = global->Messages();
+  ASSERT_EQ(states.size(), 1u);
+  EXPECT_EQ(states[0].first, "DebugRouter");
+  const auto state = ParseJson(states[0].second);
+  EXPECT_EQ(state["method"], "DebugRouter.State");
+  EXPECT_EQ(state["params"]["ConnectState"], Json::Value(0));
+#endif
+}
+
+TEST_F(DebugRouterCoreConcurrencyTest,
+       ImplicitGlobalSessionRoutesModernAndLegacyMessages) {
+  auto handler = std::make_shared<RecordingSessionHandler>();
+  core_->SetDebugSessionHandler(handler);
+  auto modern = OpenSessionConnection(101);
+  auto legacy = OpenConnection(202, nullptr);
+  ASSERT_EQ(handler->creations.size(), 2u);
+  const int32_t global_modern = handler->creations[0].second;
+  const int32_t global_legacy = handler->creations[1].second;
+  EXPECT_EQ(handler->creations[0].first, protocol::kGlobalTargetId);
+  EXPECT_EQ(handler->creations[1].first, protocol::kGlobalTargetId);
+  EXPECT_TRUE(modern->SentMessages().empty());
+  EXPECT_TRUE(legacy->SentMessages().empty());
+
+  // Global target -1 is never advertised in TargetList / SessionList.
+  Receive(
+      R"({"event":"Customized","data":{"type":"ListTarget","sender":1,"data":{"client_id":101}}})",
+      modern);
+  Receive(
+      R"({"event":"Customized","data":{"type":"ListSession","sender":1,"data":{"client_id":202}}})",
+      legacy);
+  ASSERT_EQ(modern->SentMessages().size(), 1u);
+  ASSERT_EQ(legacy->SentMessages().size(), 1u);
+  EXPECT_TRUE(ParseJson(modern->SentMessages()[0])["data"]["data"].empty());
+  EXPECT_TRUE(ParseJson(legacy->SentMessages()[0])["data"]["data"].empty());
+  modern->ClearSentMessages();
+  legacy->ClearSentMessages();
+
+  auto global_handler = std::make_shared<RecordingGlobalHandler>();
+  core_->AddGlobalHandler(global_handler);
+  const auto send_in = [&](const auto& conn, uint32_t cid, const char* key,
+                           const char* type, const char* body) {
+    Json::Value msg;
+    msg["event"] = "Customized";
+    msg["data"]["type"] = type;
+    msg["data"]["sender"] = 1;
+    msg["data"]["data"]["client_id"] = cid;
+    msg["data"]["data"][key] = -1;
+    msg["data"]["data"]["message"] = body;
+    Receive(msg.toStyledString(), conn);
+  };
+  send_in(modern, 101, "target_id", "CDP", "trace");
+  send_in(modern, 101, "target_id", "GetStopAtEntry", "mts");
+  send_in(legacy, 202, "session_id", "CDP", "io");
+  send_in(legacy, 202, "session_id", "GetStopAtEntry", "bts");
+  EXPECT_EQ(handler->messages, (std::vector<RecordingSessionHandler::Message>{
+                                   {global_modern, "CDP", "trace"},
+                                   {global_modern, "GetStopAtEntry", "mts"},
+                                   {global_legacy, "CDP", "io"},
+                                   {global_legacy, "GetStopAtEntry", "bts"},
+                               }));
+  EXPECT_EQ(global_handler->Messages(),
+            (std::vector<std::pair<std::string, std::string>>{
+                {"CDP", "trace"},
+                {"GetStopAtEntry", "mts"},
+                {"CDP", "io"},
+                {"GetStopAtEntry", "bts"},
+            }));
+
+  core_->SendSessionDataAsync(global_modern, "CDP", "r1");
+  core_->SendSessionDataAsync(global_modern, "GetStopAtEntry", "r2");
+  core_->SendSessionDataAsync(global_legacy, "CDP", "r3");
+  core_->SendSessionDataAsync(global_legacy, "GetStopAtEntry", "r4");
+  DrainExecutor();
+  const auto expect_out = [](const auto& conn, uint32_t cid, const char* key,
+                             const char* other_key, const char* body0,
+                             const char* body1) {
+    ASSERT_EQ(conn->SentMessages().size(), 2u);
+    for (size_t i = 0; i < 2u; ++i) {
+      const auto root = ParseJson(conn->SentMessages()[i]);
+      EXPECT_FALSE(root.isMember("mark"));
+      EXPECT_EQ(root["data"]["type"], i == 0 ? "CDP" : "GetStopAtEntry");
+      EXPECT_EQ(root["data"]["data"]["client_id"].asUInt(), cid);
+      EXPECT_EQ(root["data"]["data"][key].asInt(), -1);
+      EXPECT_FALSE(root["data"]["data"].isMember(other_key));
+      EXPECT_EQ(root["data"]["data"]["message"], i == 0 ? body0 : body1);
+    }
+  };
+  expect_out(modern, 101, "target_id", "session_id", "r1", "r2");
+  expect_out(legacy, 202, "session_id", "target_id", "r3", "r4");
+}
+
+TEST_F(DebugRouterCoreConcurrencyTest,
+       ImplicitGlobalSessionIgnoresExplicitTeardownAndClosesWithConnection) {
+  auto handler = std::make_shared<RecordingSessionHandler>();
+  core_->SetDebugSessionHandler(handler);
+  auto modern = OpenSessionConnection(101);
+  auto legacy = OpenConnection(202, nullptr);
+  ASSERT_EQ(handler->creations.size(), 2u);
+  const auto global_modern = handler->creations[0].second;
+  const auto global_legacy = handler->creations[1].second;
+  Receive(MakeDestroySessionJson(101, global_modern), modern);
+  core_->Pull(-1);
+  DrainExecutor();
+  EXPECT_TRUE(modern->SentMessages().empty());
+  EXPECT_TRUE(handler->destructions.empty());
+  core_->SendSessionDataAsync(global_modern, "CDP", "still-alive");
+  DrainExecutor();
+  ASSERT_EQ(modern->SentMessages().size(), 1u);
+  EXPECT_EQ(ParseJson(modern->SentMessages()[0])["data"]["data"]["message"],
+            "still-alive");
+  modern->ClearSentMessages();
+
+  Close(modern);
+  EXPECT_TRUE(modern->SentMessages().empty());
+  EXPECT_EQ(handler->destructions, std::vector<int32_t>{global_modern});
+  core_->SendSessionDataAsync(global_legacy, "CDP", "alive");
+  DrainExecutor();
+  ExpectSessionMessage(legacy, 202, -1, "CDP", "alive");
+}
+
+TEST_F(DebugRouterCoreConcurrencyTest,
+       LateHandlerRegistrationBackfillsGlobalSessions) {
+  auto initialized = OpenSessionConnection(101);
+  auto pending = std::make_shared<TestTransceiver>();
+  Open(pending);
+
+  auto global_handler = std::make_shared<RecordingGlobalHandler>();
+  core_->AddGlobalHandler(global_handler);
+  Receive(
+      R"({"event":"Customized","data":{"type":"CDP","sender":1,"data":{"client_id":101,"target_id":-1,"message":"only-global"}}})",
+      initialized);
+  EXPECT_EQ(global_handler->Messages(),
+            (std::vector<std::pair<std::string, std::string>>{
+                {"CDP", "only-global"}}));
+
+  auto h1 = std::make_shared<RecordingSessionHandler>();
+  auto h2 = std::make_shared<RecordingSessionHandler>();
+  core_->SetDebugSessionHandler(h1);
+  core_->SetDebugSessionHandler(nullptr);
+  core_->SetDebugSessionHandler(h2);
+  DrainExecutor();
+  ASSERT_EQ(h1->creations.size(), 1u);
+  EXPECT_EQ(h1->creations[0].first, protocol::kGlobalTargetId);
+  EXPECT_TRUE(h2->creations.empty());
+
+  Receive(MakeInitJson(101, "connector_1_0"), initialized);
+  EXPECT_EQ(h1->creations.size(), 1u);
+
+  Receive(MakeInitJson(202, "connector_1_0"), pending);
+  ASSERT_EQ(h1->creations.size(), 2u);
+  EXPECT_EQ(h1->creations[1].first, protocol::kGlobalTargetId);
+  EXPECT_TRUE(h2->creations.empty());
+  EXPECT_EQ(core_->SessionCountForTest(), 2u);
+
+  // Rejection leaves no route.
+  ResetState();
+  auto rejected_conn = OpenSessionConnection(101);
+  auto h3 = std::make_shared<RecordingSessionHandler>();
+  h3->on_create = [] { return false; };
+  core_->SetDebugSessionHandler(h3);
+  DrainExecutor();
+  EXPECT_EQ(core_->SessionCountForTest(), 0u);
+  EXPECT_TRUE(h3->destructions.empty());
 }
 
 TEST_F(DebugRouterCoreConcurrencyTest, ConcurrentAddSameGlobalHandler) {
@@ -995,7 +1651,8 @@ TEST_F(DebugRouterCoreConcurrencyTest,
 }
 #endif
 
-#if ENABLE_MESSAGE_IMPL && defined(DEBUGROUTER_ENABLE_IOS_USB_START_PORT)
+#if ENABLE_MESSAGE_IMPL && !defined(_WIN32) && \
+    defined(DEBUGROUTER_ENABLE_IOS_USB_START_PORT)
 TEST_F(DebugRouterCoreConcurrencyTest,
        RestartingUsbServerClosesConnectionOnce) {
   auto listener = std::make_shared<RecordingStateListener>();
@@ -1003,16 +1660,22 @@ TEST_F(DebugRouterCoreConcurrencyTest,
   core_->EnableDebugChannel();
   DrainExecutor();
 
-  auto connection = std::make_shared<TestTransceiver>(ConnectionType::kUsb);
-  Open(connection);
+  auto connection = ConnectUsb();
+  auto second = ConnectUsb(202);
   ASSERT_EQ(core_->GetConnectionState(), CONNECTED);
-
   ASSERT_TRUE(core_->SetUSBStartPort(socket_server::kStartPort));
   DrainExecutor();
-
-  EXPECT_EQ(listener->CloseCount(), 1);
-  EXPECT_EQ(connection->DisconnectCount(), 1);
+  EXPECT_TRUE(connection->WaitForClose());
+  EXPECT_TRUE(second->WaitForClose());
+  EXPECT_EQ(listener->CloseCount(), 2);
   EXPECT_EQ(core_->GetConnectionState(), DISCONNECTED);
+
+  auto next = ConnectUsb(303);
+  EXPECT_EQ(core_->GetConnectionState(), CONNECTED);
+  core_->Disconnect();
+  DrainExecutor();
+  EXPECT_TRUE(next->WaitForClose());
+  EXPECT_EQ(listener->CloseCount(), 3);
 }
 #endif
 
@@ -1091,17 +1754,23 @@ TEST_F(DebugRouterCoreConcurrencyTest,
       0);
 }
 
+#if ENABLE_MESSAGE_IMPL && !defined(_WIN32)
 TEST_F(DebugRouterCoreConcurrencyTest,
-       DisconnectNotifiesOnlyOnceWhenClearingConnections) {
+       DisconnectNotifiesOnlyOnceForEachTransportConnection) {
   auto global_handler = std::make_shared<RecordingGlobalHandler>();
   core_->AddGlobalHandler(global_handler);
-  auto connection = std::make_shared<TestTransceiver>();
-
-  Open(connection);
+  auto listener = std::make_shared<RecordingStateListener>();
+  core_->AddStateListener(listener);
+  auto first = ConnectUsb(101);
+  auto second = ConnectUsb(202);
   core_->Disconnect();
   core_->Disconnect();
   DrainExecutor();
-  Close(connection);
+  EXPECT_TRUE(first->WaitForClose());
+  EXPECT_TRUE(second->WaitForClose());
+  EXPECT_EQ(listener->OpenedTypes().size(), 2u);
+  EXPECT_EQ(listener->CloseCount(), 2);
+  EXPECT_FALSE(core_->IsConnected());
 
   const auto messages = global_handler->Messages();
   ASSERT_EQ(messages.size(), 2u);
@@ -1117,43 +1786,100 @@ TEST_F(DebugRouterCoreConcurrencyTest,
 
 TEST_F(DebugRouterCoreConcurrencyTest,
        UsbAndWebSocketCoexistenceWithDisableDebugChannel) {
-  core_->EnableDebugChannel();
-
+  auto listener = std::make_shared<RecordingStateListener>();
+  auto global = std::make_shared<RecordingGlobalHandler>();
+  core_->AddStateListener(listener);
+  core_->AddGlobalHandler(global);
   auto ws_conn = std::make_shared<TestTransceiver>(ConnectionType::kWebSocket);
-  auto usb_conn = std::make_shared<TestTransceiver>(ConnectionType::kUsb);
   Open(ws_conn);
-  Open(usb_conn);
-
-  EXPECT_EQ(ws_conn->DisconnectCount(), 0);
+  auto usb = ConnectUsb();
   EXPECT_EQ(core_->GetConnectionState(), CONNECTED);
 
-  // Disabling debug channel disconnects only USB while keeping WS CONNECTED.
   core_->DisableDebugChannel();
-  EXPECT_EQ(core_->GetConnectionState(), CONNECTED);
   DrainExecutor();
-  EXPECT_GE(usb_conn->DisconnectCount(), 1);
+  EXPECT_TRUE(usb->WaitForClose());
+  EXPECT_EQ(listener->CloseCount(), 1);
   EXPECT_EQ(ws_conn->DisconnectCount(), 0);
   EXPECT_EQ(core_->GetConnectionState(), CONNECTED);
+  EXPECT_EQ(global->Messages().size(), 1u);
+  Receive(MakeInitJson(202), ws_conn);
+  EXPECT_EQ(ws_conn->SentMessages().size(), 1u);
 
   Close(ws_conn);
   EXPECT_EQ(core_->GetConnectionState(), DISCONNECTED);
-
-  // USB-only session transitions asynchronously to DISCONNECTED after
-  // UpdateServerState() runs on the executor.
-  core_->EnableDebugChannel();
-  auto usb_only = std::make_shared<TestTransceiver>(ConnectionType::kUsb);
-  Open(usb_only);
+  auto usb_only = ConnectUsb(303);
   EXPECT_EQ(core_->GetConnectionState(), CONNECTED);
-
   core_->DisableDebugChannel();
   DrainExecutor();
-  EXPECT_GE(usb_only->DisconnectCount(), 1);
+  EXPECT_TRUE(usb_only->WaitForClose());
+  EXPECT_EQ(listener->CloseCount(), 3);
   EXPECT_EQ(core_->GetConnectionState(), DISCONNECTED);
+  EXPECT_EQ(global->Messages().size(), 4u);
 }
 
-TEST_F(
-    DebugRouterCoreConcurrencyTest,
-    FlushTargetListUsesPerConnectionClientIdAndSendTargetsDefaultConnection) {
+TEST_F(DebugRouterCoreConcurrencyTest,
+       DisconnectRevokesSessionsBeforeReportingDisconnectedWithoutWireEvents) {
+  core_->EnableAllTargets();
+  const auto target =
+      core_->Plug(std::make_shared<RecordingNativeTarget>("LynxView", "page"));
+  auto handler = std::make_shared<RecordingSessionHandler>();
+  auto global = std::make_shared<RecordingGlobalHandler>();
+  core_->SetDebugSessionHandler(handler);
+  core_->AddGlobalHandler(global);
+  auto first = ConnectUsb(101);
+  auto second = ConnectUsb(202);
+  for (const auto& entry :
+       {std::make_pair(first.get(), 101), std::make_pair(second.get(), 202)}) {
+    Json::Value request;
+    request["event"] = "Customized";
+    auto& data = request["data"];
+    data["type"] = "CreateSession";
+    data["sender"] = 1;
+    auto& payload = data["data"];
+    payload["client_id"] = entry.second;
+    payload["target_id"] = target;
+    payload["request_id"] = "create";
+    ASSERT_TRUE(entry.first->Send(Json::FastWriter().write(request)));
+    std::string reply;
+    ASSERT_TRUE(entry.first->Read(reply));
+    const auto created = ParseJson(reply)["data"]["data"];
+    ASSERT_FALSE(created.isMember("error"));
+    EXPECT_GT(created["session_id"].asInt(), 0);
+  }
+  DrainExecutor();
+  ASSERT_EQ(handler->creations.size(), 4u);
+  std::vector<int32_t> ids;
+  for (const auto& entry : handler->creations) {
+    ids.push_back(entry.second);
+  }
+  global->on_message = [&](const std::string& message) {
+    EXPECT_EQ(ParseJson(message)["params"]["ConnectState"].asInt(), 0);
+    EXPECT_TRUE(std::is_permutation(ids.begin(), ids.end(),
+                                    handler->destructions.begin(),
+                                    handler->destructions.end()));
+    EXPECT_EQ(core_->SessionCountForTest(), 0u);
+  };
+  core_->Disconnect();
+  core_->Disconnect();
+  DrainExecutor();
+  global->on_message = nullptr;
+  EXPECT_TRUE(first->WaitForClose());
+  EXPECT_TRUE(second->WaitForClose());
+  EXPECT_EQ(handler->destructions.size(), ids.size());
+  const auto messages = global->Messages();
+  ASSERT_EQ(messages.size(), 2u);
+  for (size_t i = 0; i < messages.size(); ++i) {
+    EXPECT_EQ(messages[i].first, "DebugRouter");
+    const auto state = ParseJson(messages[i].second);
+    EXPECT_EQ(state["method"], "DebugRouter.State");
+    EXPECT_EQ(state["params"]["ConnectState"], Json::Value(i == 0 ? 1 : 0));
+  }
+  EXPECT_FALSE(core_->IsConnected());
+}
+#endif
+
+TEST_F(DebugRouterCoreConcurrencyTest,
+       FlushTargetListAndBroadcastSendUsePerConnectionClientId) {
   auto conn_a = std::make_shared<TestTransceiver>(ConnectionType::kWebSocket);
   auto conn_b = std::make_shared<TestTransceiver>(ConnectionType::kWebSocket);
   Open(conn_a);
@@ -1184,7 +1910,12 @@ TEST_F(
   core_->Send("raw-default");
   DrainExecutor();
 
-  EXPECT_TRUE(conn_a->SentMessages().empty());
+  ASSERT_EQ(conn_a->SentMessages().size(), 2u);
+  Json::Value sent_a = ParseJson(conn_a->SentMessages()[0]);
+  EXPECT_EQ(sent_a["data"]["type"].asString(), "CDP");
+  EXPECT_EQ(sent_a["data"]["sender"].asUInt(), 101u);
+  EXPECT_EQ(sent_a["data"]["data"]["client_id"].asUInt(), 101u);
+  EXPECT_EQ(conn_a->SentMessages()[1], "raw-default");
   ASSERT_EQ(conn_b->SentMessages().size(), 2u);
   Json::Value sent_b = ParseJson(conn_b->SentMessages()[0]);
   EXPECT_EQ(sent_b["data"]["type"].asString(), "CDP");
@@ -1197,12 +1928,18 @@ TEST_F(
   Close(conn_b);
   EXPECT_TRUE(core_->IsConnected());
 
-  core_->SendData(R"({"dropped":true})", "CDP", target_id, 8, false);
-  core_->Send("raw-dropped");
+  core_->SendData(R"({"remaining":true})", "CDP", target_id, 8, false);
+  core_->Send("raw-remaining");
   DrainExecutor();
-  EXPECT_TRUE(conn_a->SentMessages().empty());
   EXPECT_TRUE(conn_b->SentMessages().empty());
+  ASSERT_EQ(conn_a->SentMessages().size(), 2u);
+  Json::Value remaining_a = ParseJson(conn_a->SentMessages()[0]);
+  EXPECT_EQ(remaining_a["data"]["type"].asString(), "CDP");
+  EXPECT_EQ(remaining_a["data"]["sender"].asUInt(), 101u);
+  EXPECT_EQ(remaining_a["data"]["data"]["client_id"].asUInt(), 101u);
+  EXPECT_EQ(conn_a->SentMessages()[1], "raw-remaining");
 
+  conn_a->ClearSentMessages();
   core_->Pull(target_id);
   DrainExecutor();
   EXPECT_TRUE(conn_b->SentMessages().empty());
@@ -1303,45 +2040,54 @@ TEST_F(DebugRouterCoreConcurrencyTest,
        SendDataAndOnMessageDropInactivePulledAndMissingTargets) {
   auto handler = std::make_shared<RecordingTargetHandler>();
   core_->AddTargetHandler(handler);
-  auto conn = OpenSessionConnection();
-
   auto inactive_target =
       std::make_shared<RecordingNativeTarget>("LynxView", "inactive");
   const int32_t inactive_id = core_->Plug(inactive_target);
-  DrainExecutor();
-  conn->ClearSentMessages();
-
-  core_->SendData(R"({"drop":1})", "CDP", inactive_id, 1, false);
-  DrainExecutor();
-  Receive(MakeCdpJson(101, inactive_id, R"({"drop":1})"), conn);
-  EXPECT_TRUE(conn->SentMessages().empty());
-  EXPECT_TRUE(inactive_target->Messages().empty());
-  EXPECT_TRUE(handler->Messages().empty());
-
-  core_->EnableAllTargets();
   auto pulled_target =
       std::make_shared<RecordingNativeTarget>("LynxView", "pulled");
   const int32_t pulled_id = core_->Plug(pulled_target);
+  core_->EnableSingleTarget(pulled_id);
   core_->Pull(pulled_id);
-  DrainExecutor();
-  conn->ClearSentMessages();
 
-  for (int32_t target_id : {pulled_id, 9999}) {
-    core_->SendData(R"({"drop":2})", "CDP", target_id, 2, false);
-    DrainExecutor();
-    Receive(MakeCdpJson(101, target_id, R"({"drop":2})"), conn);
+  auto legacy = OpenConnection(101, nullptr);
+  auto modern = OpenSessionConnection(202);
+  auto extension = ParseJson(
+      R"({"event":"Customized","data":{"type":"xdb_jsb","sender":1,"data":{"client_id":202,"message":"extension"}}})");
+  for (int32_t target_id : {inactive_id, pulled_id, 9999}) {
+    core_->SendData("drop", "CDP", target_id, 2, false);
+    core_->SendData("drop", "xdb_jsb", target_id, 2, false);
+    Receive(MakeCdpJson(101, target_id, "drop"), legacy);
+    extension["data"]["data"]["target_id"] = target_id;
+    Receive(extension.toStyledString(), modern);
   }
-  EXPECT_TRUE(conn->SentMessages().empty());
+  EXPECT_TRUE(legacy->SentMessages().empty());
+  EXPECT_TRUE(modern->SentMessages().empty());
+  EXPECT_TRUE(inactive_target->Messages().empty());
   EXPECT_TRUE(pulled_target->Messages().empty());
   EXPECT_TRUE(handler->Messages().empty());
 
-  core_->SendData(R"({"ok":1})", "CDP", inactive_id, 3, false);
-  DrainExecutor();
-  Receive(MakeCdpJson(101, inactive_id, R"({"ok":2})"), conn);
-  EXPECT_EQ(conn->SentMessages().size(), 1u);
-  ASSERT_EQ(inactive_target->Messages().size(), 1u);
-  EXPECT_EQ(inactive_target->Messages()[0].second, R"({"ok":2})");
-  EXPECT_EQ(handler->Messages().size(), 1u);
+  core_->EnableAllTargets();
+  core_->SendData("active", "xdb_jsb", inactive_id, 3, false);
+  Receive(MakeCdpJson(101, inactive_id, "cdp"), legacy);
+  extension["data"]["data"]["target_id"] = inactive_id;
+  Receive(extension.toStyledString(), modern);
+  ExpectSessionMessage(legacy, 101, inactive_id, "xdb_jsb", "active");
+  ASSERT_EQ(legacy->SentMessages().size(), 1u);
+  EXPECT_EQ(ParseJson(legacy->SentMessages().front())["mark"], Json::Value(3));
+  ASSERT_EQ(modern->SentMessages().size(), 1u);
+  const auto frame = ParseJson(modern->SentMessages().front());
+  EXPECT_FALSE(frame.isMember("mark"));
+  EXPECT_EQ(frame["data"]["type"], "xdb_jsb");
+  const auto& payload = frame["data"]["data"];
+  EXPECT_EQ(payload["target_id"], Json::Value(inactive_id));
+  EXPECT_FALSE(payload.isMember("session_id"));
+  EXPECT_EQ(payload["message"], "active");
+  EXPECT_EQ(inactive_target->Messages(),
+            (std::vector<std::pair<std::string, std::string>>{
+                {"CDP", "cdp"}, {"xdb_jsb", "extension"}}));
+  EXPECT_EQ(handler->Messages(),
+            (std::vector<std::pair<int, std::string>>{
+                {inactive_id, "CDP:cdp"}, {inactive_id, "xdb_jsb:extension"}}));
 }
 
 TEST_F(DebugRouterCoreConcurrencyTest,
@@ -1362,7 +2108,7 @@ TEST_F(DebugRouterCoreConcurrencyTest,
   DrainExecutor();
   ASSERT_EQ(conn->SentMessages().size(), 1u);
   EXPECT_EQ(ParseJson(conn->SentMessages()[0])["data"]["type"].asString(),
-            "SessionList");
+            "TargetList");
   EXPECT_TRUE(HasActiveTarget(target_id));
   EXPECT_EQ(InactiveTargetCount(), 0u);
 

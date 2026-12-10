@@ -98,7 +98,8 @@ TEST(SessionProtocolTest, CreateSessionRoundTripsOptionalRequestId) {
       payload["request_id"] = *request_id;
     }
     auto wire = Customized("CreateSession", payload);
-    auto body = RemoteDebugProtocol::Parse(wire);
+    EXPECT_EQ(RemoteDebugProtocol::Parse(wire, false), nullptr);
+    auto body = RemoteDebugProtocol::Parse(wire, true);
     ASSERT_NE(body, nullptr);
     auto custom = body->AsCustom();
     ASSERT_TRUE(custom->Is4CreateSession());
@@ -123,7 +124,7 @@ TEST(SessionProtocolTest, SessionCreatedRoundTripsSuccessAndFailure) {
       success["request_id"] = *request_id;
     }
     auto wire = Customized("SessionCreated", success);
-    auto body = RemoteDebugProtocol::Parse(wire);
+    auto body = RemoteDebugProtocol::Parse(wire, true);
     ASSERT_NE(body, nullptr);
     auto custom = body->AsCustom();
     ASSERT_TRUE(custom->Is4SessionCreated());
@@ -144,7 +145,7 @@ TEST(SessionProtocolTest, SessionCreatedRoundTripsSuccessAndFailure) {
   payload["request_id"] = "req-2";
   payload["error"] = ParseJson(R"({"code":0,"message":"target missing"})");
   auto failure = Customized("SessionCreated", payload);
-  auto body = RemoteDebugProtocol::Parse(failure);
+  auto body = RemoteDebugProtocol::Parse(failure, true);
   ASSERT_NE(body, nullptr);
   auto data = body->AsCustom()->AsSessionCreated();
   ASSERT_NE(data, nullptr);
@@ -161,7 +162,7 @@ TEST(SessionProtocolTest, SessionCreatedRoundTripsSuccessAndFailure) {
 TEST(SessionProtocolTest, DestroySessionAndSessionDestroyedRoundTrip) {
   auto payload = ParseJson(R"({"client_id":23,"session_id":12})");
   auto destroy = Customized("DestroySession", payload);
-  auto request = RemoteDebugProtocol::Parse(destroy);
+  auto request = RemoteDebugProtocol::Parse(destroy, true);
   ASSERT_NE(request, nullptr);
   ASSERT_TRUE(request->AsCustom()->Is4DestroySession());
   auto request_data = request->AsCustom()->AsDestroySession();
@@ -172,7 +173,7 @@ TEST(SessionProtocolTest, DestroySessionAndSessionDestroyedRoundTrip) {
             destroy);
 
   auto destroyed = Customized("SessionDestroyed", payload);
-  auto reply = RemoteDebugProtocol::Parse(destroyed);
+  auto reply = RemoteDebugProtocol::Parse(destroyed, true);
   ASSERT_NE(reply, nullptr);
   ASSERT_TRUE(reply->AsCustom()->Is4SessionDestroyed());
   auto reply_data = reply->AsCustom()->AsSessionDestroyed();
@@ -191,15 +192,18 @@ TEST(SessionProtocolTest, RejectsMalformedControlPayloads) {
   auto check_ids = [&](const char* type,
                        std::initializer_list<const char*> ids) {
     SCOPED_TRACE(type);
-    EXPECT_EQ(RemoteDebugProtocol::Parse(Customized(type, Json::Value(1))),
-              nullptr);
+    EXPECT_EQ(
+        RemoteDebugProtocol::Parse(Customized(type, Json::Value(1)), true),
+        nullptr);
     for (const char* id : ids) {
       SCOPED_TRACE(id);
       auto invalid = payload;
       invalid.removeMember(id);
-      EXPECT_EQ(RemoteDebugProtocol::Parse(Customized(type, invalid)), nullptr);
+      EXPECT_EQ(RemoteDebugProtocol::Parse(Customized(type, invalid), true),
+                nullptr);
       invalid[id] = "7";
-      EXPECT_EQ(RemoteDebugProtocol::Parse(Customized(type, invalid)), nullptr);
+      EXPECT_EQ(RemoteDebugProtocol::Parse(Customized(type, invalid), true),
+                nullptr);
     }
   };
   check_ids("CreateSession", {"client_id", "target_id"});
@@ -211,7 +215,8 @@ TEST(SessionProtocolTest, RejectsMalformedControlPayloads) {
     for (const auto& request_id : {Json::Value(), Json::Value(1)}) {
       auto invalid = payload;
       invalid["request_id"] = request_id;
-      EXPECT_EQ(RemoteDebugProtocol::Parse(Customized(type, invalid)), nullptr);
+      EXPECT_EQ(RemoteDebugProtocol::Parse(Customized(type, invalid), true),
+                nullptr);
     }
   }
   for (const char* error :
@@ -220,7 +225,46 @@ TEST(SessionProtocolTest, RejectsMalformedControlPayloads) {
     SCOPED_TRACE(error);
     auto invalid = payload;
     invalid["error"] = ParseJson(error);
-    EXPECT_EQ(RemoteDebugProtocol::Parse(Customized("SessionCreated", invalid)),
+    EXPECT_EQ(
+        RemoteDebugProtocol::Parse(Customized("SessionCreated", invalid), true),
+        nullptr);
+  }
+}
+
+TEST(SessionProtocolTest,
+     MalformedControlMessagesNeverFallThroughToExtensions) {
+  const auto payload = ParseJson(
+      R"({"client_id":23,"session_id":12,"target_id":7,"message":{}})");
+  for (bool modern : {false, true}) {
+    SCOPED_TRACE(modern);
+    EXPECT_EQ(RemoteDebugProtocol::Parse(Customized("App", payload), modern),
+              nullptr);
+    for (const char* key : {"url", "type"}) {
+      SCOPED_TRACE(key);
+      auto card = payload;
+      card["url"] = "app://demo";
+      card["type"] = "page";
+      card.removeMember(key);
+      EXPECT_EQ(
+          RemoteDebugProtocol::Parse(Customized("OpenCard", card), modern),
+          nullptr);
+      card[key] = 1;
+      EXPECT_EQ(
+          RemoteDebugProtocol::Parse(Customized("OpenCard", card), modern),
+          nullptr);
+    }
+  }
+
+  for (const char* type : {"D2RStopAtEntry", "D2RStopLepusAtEntry"}) {
+    SCOPED_TRACE(type);
+    auto stop = payload;
+    EXPECT_EQ(RemoteDebugProtocol::Parse(Customized(type, stop), false),
+              nullptr);
+    stop["stop_at_entry"] = "true";
+    EXPECT_EQ(RemoteDebugProtocol::Parse(Customized(type, stop), false),
+              nullptr);
+    const auto legacy = ParseJson(R"({"client_id":23,"stop_at_entry":true})");
+    EXPECT_EQ(RemoteDebugProtocol::Parse(Customized(type, legacy), true),
               nullptr);
   }
 }
@@ -239,69 +283,92 @@ TEST(SessionProtocolTest, SessionListSignsTheAdvertisedTargetFields) {
   EXPECT_EQ(legacy["data"]["signature"].asString(),
             "72aef98e7e92d8be1470e98350eec4f7");
 
-  data->include_target_id_ = true;
-  expected[0]["target_id"] = 7;
-  auto expanded = Encode(body);
-  EXPECT_EQ(expanded["data"]["data"], expected);
-  EXPECT_EQ(expanded["data"]["signature"].asString(),
-            "a8eda7c36ce0fa69f4bdd13ea6846049");
+  body = RemoteDebugProtocol::CreateProtocolBody4Custom("TargetList", 91, data);
+  auto modern = Encode(body);
+  EXPECT_EQ(modern["data"]["type"], "TargetList");
+  EXPECT_EQ(modern["data"]["data"],
+            ParseJson(R"([{"target_id":7,"type":"page","url":"app://demo"}])"));
+  EXPECT_FALSE(modern["data"].isMember("signature"));
 }
 
-TEST(SessionProtocolTest, SessionControlTypesCanUseGenericCdpPayload) {
-  const auto data =
-      ParseJson(R"({"client_id":23,"session_id":12,"message":"data"})");
-  auto cdp = std::make_shared<CustomData4CDP>();
-  cdp->target_id_ = 12;
-  cdp->client_id_ = 23;
-  cdp->message_ = "data";
-
-  for (const char* type : {"CreateSession", "SessionCreated", "DestroySession",
-                           "SessionDestroyed"}) {
-    SCOPED_TRACE(type);
-    auto body = RemoteDebugProtocol::CreateProtocolBody4Custom(type, 91, cdp);
-    EXPECT_EQ(Encode(body), Customized(type, data));
-  }
-}
-
-TEST(SessionProtocolTest, ExtensionRoundTripsTargetKeyAndPrefersTargetId) {
-  auto payload = ParseJson(R"({"client_id":23,"message":"data"})");
-  for (const std::string key : {"target_id", "session_id"}) {
-    auto input = payload;
-    input[key] = 7;
-    auto wire = Customized("xdb_jsb", input);
-    auto body = RemoteDebugProtocol::Parse(wire);
+TEST(SessionProtocolTest, ParsesNewAndLegacyListRequestsDistinctly) {
+  auto payload = ParseJson(R"({"client_id":23})");
+  for (const bool modern : {false, true}) {
+    const char* type = modern ? "ListTarget" : "ListSession";
+    auto wire = Customized(type, payload);
+    EXPECT_EQ(RemoteDebugProtocol::Parse(wire, !modern), nullptr);
+    auto body = RemoteDebugProtocol::Parse(wire, modern);
     ASSERT_NE(body, nullptr);
-    auto extension = body->AsCustom()->AsExtension();
-    ASSERT_NE(extension, nullptr);
-    EXPECT_EQ(extension->target_id_, 7);
-    EXPECT_EQ(extension->use_target_id_key_, key == "target_id");
-    EXPECT_EQ(Encode(body), wire);
+    auto custom = body->AsCustom();
+    EXPECT_EQ(custom->Is4ListTargets(), modern);
+    EXPECT_EQ(custom->Is4LegacyListSessions(), !modern);
+    EXPECT_EQ(custom->list_targets_data_->client_id_, 23u);
   }
-
-  payload["target_id"] = 7;
-  payload["session_id"] = 12;
-  auto body = RemoteDebugProtocol::Parse(Customized("xdb_jsb", payload));
-  ASSERT_NE(body, nullptr);
-  EXPECT_EQ(body->AsCustom()->AsExtension()->target_id_, 7);
-  payload["target_id"] = "invalid";
-  EXPECT_EQ(RemoteDebugProtocol::Parse(Customized("xdb_jsb", payload)),
-            nullptr);
 }
 
-TEST(SessionProtocolTest, CDPUsesOnlySessionId) {
-  auto payload =
-      ParseJson(R"({"client_id":23,"target_id":7,"message":"data"})");
-  EXPECT_EQ(RemoteDebugProtocol::Parse(Customized("CDP", payload)), nullptr);
+TEST(SessionProtocolTest, ExtensionUsesTargetIdInModernAndSessionIdInLegacy) {
+  const auto base = ParseJson(R"({"client_id":23,"message":"data"})");
+  for (const bool modern : {false, true}) {
+    const char* key = modern ? "target_id" : "session_id";
+    auto payload = base;
+    EXPECT_EQ(
+        RemoteDebugProtocol::Parse(Customized("xdb_jsb", payload), modern),
+        nullptr);
+    payload[modern ? "session_id" : "target_id"] = 7;
+    EXPECT_EQ(
+        RemoteDebugProtocol::Parse(Customized("xdb_jsb", payload), modern),
+        nullptr);
+    payload = base;
+    payload[key] = "invalid";
+    EXPECT_EQ(
+        RemoteDebugProtocol::Parse(Customized("xdb_jsb", payload), modern),
+        nullptr);
+    for (int32_t id : {7, kGlobalTargetId}) {
+      payload[key] = id;
+      auto wire = Customized("xdb_jsb", payload);
+      auto body = RemoteDebugProtocol::Parse(wire, modern);
+      ASSERT_NE(body, nullptr);
+      EXPECT_EQ(body->AsCustom()->AsExtension()->use_target_id_key_, modern);
+      EXPECT_EQ(body->AsCustom()->AsExtension()->target_id_, id);
+      EXPECT_EQ(Encode(body), wire);
+    }
+  }
+}
 
-  payload["session_id"] = 12;
-  auto body = RemoteDebugProtocol::Parse(Customized("CDP", payload));
-  ASSERT_NE(body, nullptr);
-  auto cdp = body->AsCustom()->AsCDP();
-  ASSERT_NE(cdp, nullptr);
-  EXPECT_EQ(cdp->target_id_, 12);
-  EXPECT_FALSE(cdp->use_target_id_key_);
-  payload.removeMember("target_id");
-  EXPECT_EQ(Encode(body), Customized("CDP", payload));
+TEST(SessionProtocolTest, CDPStrictlyRequiresIntegerSessionId) {
+  for (const bool modern : {false, true}) {
+    auto payload =
+        ParseJson(R"({"client_id":23,"target_id":7,"message":"data"})");
+    EXPECT_EQ(RemoteDebugProtocol::Parse(Customized("CDP", payload), modern),
+              nullptr);
+    for (const auto& invalid :
+         {Json::Value(), Json::Value("12"), Json::Value(true)}) {
+      payload["session_id"] = invalid;
+      EXPECT_EQ(RemoteDebugProtocol::Parse(Customized("CDP", payload), modern),
+                nullptr);
+    }
+    payload["session_id"] = 12;
+    auto body = RemoteDebugProtocol::Parse(Customized("CDP", payload), modern);
+    ASSERT_NE(body, nullptr);
+    EXPECT_EQ(body->AsCustom()->AsCDP()->target_id_, 12);
+    EXPECT_FALSE(body->AsCustom()->AsCDP()->use_target_id_key_);
+    payload.removeMember("target_id");
+    EXPECT_EQ(Encode(body), Customized("CDP", payload));
+
+    auto global =
+        ParseJson(R"({"client_id":23,"target_id":-1,"message":"data"})");
+    auto wire = Customized("CDP", global);
+    auto global_body = RemoteDebugProtocol::Parse(wire, modern);
+    ASSERT_EQ(global_body != nullptr, modern);
+    if (modern) {
+      EXPECT_EQ(global_body->AsCustom()->AsCDP()->target_id_, kGlobalTargetId);
+      EXPECT_TRUE(global_body->AsCustom()->AsCDP()->use_target_id_key_);
+      EXPECT_EQ(Encode(global_body), wire);
+    }
+    global["session_id"] = "invalid";
+    EXPECT_EQ(RemoteDebugProtocol::Parse(Customized("CDP", global), modern),
+              nullptr);
+  }
 }
 
 }  // namespace

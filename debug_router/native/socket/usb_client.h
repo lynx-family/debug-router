@@ -53,18 +53,6 @@ class UsbClient : public std::enable_shared_from_this<UsbClient> {
   }
 
 #ifdef TESTING
-  void SetListenerForTest(const std::shared_ptr<UsbClientListener> &listener) {
-    listener_ = listener;
-  }
-
-  void SetConnectedForTest(bool connected) {
-    is_connected_.store(connected, std::memory_order_relaxed);
-  }
-
-  void NotifyCloseForTest(int32_t code, const std::string &reason) {
-    NotifyCloseOnce(code, reason);
-  }
-
   void SubmitWorkForTest(std::function<void()> task) {
     work_thread_.submit(std::move(task));
   }
@@ -142,7 +130,6 @@ class UsbClient : public std::enable_shared_from_this<UsbClient> {
   base::SocketGuard socket_guard_;
   // mutex for close socket_fd_
   std::mutex mutex_;
-  std::atomic<bool> is_connected_ = {false};
   // Signals read/write loops to exit promptly.
   std::atomic<bool> stopping_ = {false};
   // Guards the full Stop() sequence so shutdown executes only once.

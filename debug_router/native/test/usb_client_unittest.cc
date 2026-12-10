@@ -84,26 +84,20 @@ std::string PackFrame(const std::string& message) {
   return result;
 }
 
-TEST(UsbClientTestSuite, CloseBeforeOpenDoesNotNotifyListener) {
-  auto client = std::make_shared<UsbClient>(kInvalidSocket);
+TEST(UsbClientTestSuite, PeerEOFBeforeOpenNotifiesCloseOnlyOnce) {
+  int sockets[2] = {-1, -1};
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
+
+  auto client = std::make_shared<UsbClient>(sockets[0]);
   auto listener = std::make_shared<CountingUsbClientListener>();
-  client->SetListenerForTest(listener);
+  client->Init();
+  client->StartUp(listener);
+  close(sockets[1]);
 
-  client->NotifyCloseForTest(0, "before open");
+  EXPECT_TRUE(listener->WaitForCount(listener->close_count, 1, 3000));
+  client->Stop();
 
-  EXPECT_EQ(listener->close_count.load(std::memory_order_relaxed), 0);
-  EXPECT_EQ(listener->error_count.load(std::memory_order_relaxed), 0);
-}
-
-TEST(UsbClientTestSuite, CloseAfterOpenNotifiesOnlyOnce) {
-  auto client = std::make_shared<UsbClient>(kInvalidSocket);
-  auto listener = std::make_shared<CountingUsbClientListener>();
-  client->SetListenerForTest(listener);
-  client->SetConnectedForTest(true);
-
-  client->NotifyCloseForTest(0, "after open");
-  client->NotifyCloseForTest(0, "after open again");
-
+  EXPECT_EQ(listener->open_count.load(std::memory_order_relaxed), 0);
   EXPECT_EQ(listener->close_count.load(std::memory_order_relaxed), 1);
   EXPECT_EQ(listener->error_count.load(std::memory_order_relaxed), 0);
 }
@@ -129,6 +123,7 @@ TEST(UsbClientTestSuite, PeerEOFNotifiesCloseWithoutError) {
 
   close(sockets[1]);
   client->Stop();
+  EXPECT_EQ(listener->close_count.load(std::memory_order_relaxed), 1);
 }
 
 }  // namespace

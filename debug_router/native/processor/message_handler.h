@@ -26,11 +26,22 @@ class MessageHandler {
   virtual ~MessageHandler() {}
   virtual std::unordered_map<std::string, std::string> GetClientInfo() = 0;
   virtual std::unordered_map<int, std::string> GetTargetList() = 0;
+  virtual void OnConnectionInitialized(
+      const core::MessageTransceiverPtr &source) {}
   virtual CreateSessionResult CreateSession(
       const core::MessageTransceiverPtr &source, int32_t target_id) = 0;
+  // Routes by target. Legacy messages carry the target ID in session_id.
+  // Target -1 selects the global route for this connection, including global
+  // CDP.
   virtual void OnMessage(const core::MessageTransceiverPtr &source,
                          const std::string &type, int target_id,
                          const std::string &message) = 0;
+  // Routes CDP by the session_id returned by CreateSession on this connection.
+  virtual void OnSessionMessage(const core::MessageTransceiverPtr &source,
+                                const std::string &type, int32_t session_id,
+                                const std::string &message) = 0;
+  virtual void DestroySession(const core::MessageTransceiverPtr &source,
+                              int32_t session_id) = 0;
   virtual void OpenCard(const std::string &url) = 0;
   virtual std::string HandleAppAction(const std::string &method,
                                       const std::string &params) = 0;
