@@ -38,11 +38,10 @@ std::vector<std::shared_ptr<Handler>> SnapshotHandlers(
   return snapshot;
 }
 
-int32_t FindGlobalSessionId(const SessionMap& sessions,
-                            const MessageTransceiverPtr& source) {
+int32_t FindSessionId(const SessionMap& sessions,
+                      const MessageTransceiverPtr& source, int32_t target_id) {
   for (const auto& [session_id, route] : sessions) {
-    if (route.connection == source &&
-        route.target_id == protocol::kGlobalTargetId) {
+    if (route.connection == source && route.target_id == target_id) {
       return session_id;
     }
   }
@@ -116,6 +115,13 @@ class MessageHandlerCore : public processor::MessageHandler {
                         const std::string& message) override {
     DebugRouterCore::GetInstance().DispatchSessionMessage(source, type,
                                                           session_id, message);
+  }
+
+  void OnLegacyCDPMessage(const MessageTransceiverPtr& source,
+                          int32_t target_id,
+                          const std::string& message) override {
+    DebugRouterCore::GetInstance().DispatchLegacyCDPMessage(source, target_id,
+                                                            message);
   }
 
   std::unordered_map<int, std::string> GetTargetList() override {
@@ -374,18 +380,16 @@ void DebugRouterCore::SendSessionDataOnExecutor(int32_t session_id,
     return;
   }
   const auto& processor = conn_it->second;
-  if (it->second.target_id == protocol::kGlobalTargetId) {
-    if (processor->IsSessionProtocol()) {
-      connection->Send(processor->WrapTargetMessage(
-          type, protocol::kGlobalTargetId, data, is_object));
-    } else {
-      connection->Send(processor->WrapLegacyCustomizedMessage(
-          type, protocol::kGlobalTargetId, data, -1, is_object));
-    }
-    return;
+  if (!processor->IsSessionProtocol()) {
+    connection->Send(processor->WrapLegacyCustomizedMessage(
+        type, it->second.target_id, data, -1, is_object));
+  } else if (it->second.target_id == protocol::kGlobalTargetId) {
+    connection->Send(processor->WrapTargetMessage(
+        type, protocol::kGlobalTargetId, data, is_object));
+  } else {
+    connection->Send(
+        processor->WrapSessionMessage(type, session_id, data, is_object));
   }
-  connection->Send(
-      processor->WrapSessionMessage(type, session_id, data, is_object));
 }
 
 int32_t DebugRouterCore::Plug(
@@ -466,7 +470,7 @@ void DebugRouterCore::Pull(int32_t target_id) {
             });
         for (const auto& [session_id, route] : sessions) {
           auto it = connections_.find(route.connection);
-          if (it != connections_.end()) {
+          if (it != connections_.end() && it->second->IsSessionProtocol()) {
             const auto processor = it->second;
             processor->SendSessionDestroyed(session_id);
           }
@@ -504,7 +508,8 @@ void DebugRouterCore::SetDebugSessionHandlerOnExecutor(
 
 void DebugRouterCore::SetupGlobalSession(const MessageTransceiverPtr& source) {
   const auto handler = debug_session_handler_;
-  if (!handler || FindGlobalSessionId(sessions_, source) > 0) {
+  if (!handler ||
+      FindSessionId(sessions_, source, protocol::kGlobalTargetId) > 0) {
     return;
   }
   const int32_t session_id = next_session_id_++;
@@ -516,7 +521,8 @@ void DebugRouterCore::SetupGlobalSession(const MessageTransceiverPtr& source) {
 void DebugRouterCore::DispatchGlobalSessionMessage(
     const MessageTransceiverPtr& source, const std::string& type,
     const std::string& message) {
-  const int32_t session_id = FindGlobalSessionId(sessions_, source);
+  const int32_t session_id =
+      FindSessionId(sessions_, source, protocol::kGlobalTargetId);
   if (session_id <= 0) {
     return;
   }
@@ -558,6 +564,24 @@ processor::CreateSessionResult DebugRouterCore::CreateSession(
   }
   handler->OnDestroySession(session_id);
   return {-1, -1, "target closed"};
+}
+
+// Legacy protocol identifies CDP traffic only by target_id (in wire
+// session_id), so each legacy connection has at most one compat session per
+// target: lazily created on the first CDP message and reused until target Pull
+// or disconnect.
+void DebugRouterCore::DispatchLegacyCDPMessage(
+    const MessageTransceiverPtr& source, int32_t target_id,
+    const std::string& message) {
+  const int32_t existing_session_id =
+      FindSessionId(sessions_, source, target_id);
+  const int32_t session_id = existing_session_id > 0
+                                 ? existing_session_id
+                                 : CreateSession(source, target_id).session_id;
+  if (session_id > 0 && debug_session_handler_) {
+    debug_session_handler_->OnMessage(
+        session_id, protocol::kRemoteDebugProtocolBodyData4CDP, message);
+  }
 }
 
 void DebugRouterCore::DispatchSessionMessage(

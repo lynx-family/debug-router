@@ -74,6 +74,14 @@ class MockMessageHandler final : public MessageHandler {
     message_body = message;
   }
 
+  void OnLegacyCDPMessage(const core::MessageTransceiverPtr &source,
+                          int32_t target_id,
+                          const std::string &message) override {
+    legacy_cdp_source = source;
+    legacy_cdp_target = target_id;
+    legacy_cdp_body = message;
+  }
+
   void OnSessionMessage(const core::MessageTransceiverPtr &source,
                         const std::string &type, int32_t session_id,
                         const std::string &message) override {
@@ -106,6 +114,9 @@ class MockMessageHandler final : public MessageHandler {
   std::string message_type;
   int32_t message_target = -1;
   std::string message_body;
+  core::MessageTransceiverPtr legacy_cdp_source;
+  int32_t legacy_cdp_target = -1;
+  std::string legacy_cdp_body;
   core::MessageTransceiverPtr create_source;
   core::MessageTransceiverPtr session_source;
   core::MessageTransceiverPtr destroy_source;
@@ -159,9 +170,11 @@ TEST(ProcessorTest, IsolatesClientIdAndProtocolVersionPerConnection) {
   })";
   processor_b.Process(cdp_for_101);
   EXPECT_EQ(handler.message_source, nullptr);
+  EXPECT_EQ(handler.legacy_cdp_source, nullptr);
 
   processor_a.Process(cdp_for_101);
-  EXPECT_EQ(handler.message_source, conn_a);
+  EXPECT_EQ(handler.legacy_cdp_source, conn_a);
+  EXPECT_EQ(handler.message_source, nullptr);
   EXPECT_EQ(handler.session_source, nullptr);
 
   Json::Value wrapped_a =
@@ -400,12 +413,29 @@ TEST(ProcessorTest, RoutesCdpAndExtensionsByProtocolVersionAndClientId) {
     EXPECT_EQ(handler.session_source, nullptr);
   }
 
-  // Legacy CDP and non-CDP both route via session_id -> OnMessage.
   auto legacy_conn = std::make_shared<MockTransceiver>("");
   Processor legacy(legacy_conn, &handler);
   legacy.Process(R"({"event":"Initialize","data":101})");
   EXPECT_EQ(handler.initialized_source, legacy_conn);
-  for (const auto &c : {TargetCase{"CDP", 29, "legacy-cdp"},
+  auto cdp = ParseJson(R"({"event":"Customized","data":{"type":"CDP",
+    "sender":101,"data":{"client_id":101,"session_id":29,"message":"legacy-cdp"}}})");
+  handler.message_source.reset();
+  legacy.Process(cdp.toStyledString());
+  EXPECT_EQ(handler.legacy_cdp_source, legacy_conn);
+  EXPECT_EQ(handler.legacy_cdp_target, 29);
+  EXPECT_EQ(handler.legacy_cdp_body, "legacy-cdp");
+  EXPECT_EQ(handler.message_source, nullptr);
+  EXPECT_EQ(handler.session_source, nullptr);
+
+  handler.legacy_cdp_source.reset();
+  for (int invalid_target : {0, -2}) {
+    cdp["data"]["data"]["session_id"] = invalid_target;
+    legacy.Process(cdp.toStyledString());
+    EXPECT_EQ(handler.legacy_cdp_source, nullptr);
+    EXPECT_EQ(handler.message_source, nullptr);
+    EXPECT_EQ(handler.session_source, nullptr);
+  }
+  for (const auto &c : {TargetCase{"CDP", -1, "legacy-global"},
                         TargetCase{"xdb_jsb", 31, "legacy-ext"}}) {
     handler.message_source.reset();
     Json::Value msg = ParseJson(
@@ -414,6 +444,7 @@ TEST(ProcessorTest, RoutesCdpAndExtensionsByProtocolVersionAndClientId) {
     msg["data"]["data"]["session_id"] = c.target_id;
     msg["data"]["data"]["message"] = c.body;
     legacy.Process(msg.toStyledString());
+    EXPECT_EQ(handler.legacy_cdp_source, nullptr);
     EXPECT_EQ(handler.message_source, legacy_conn);
     EXPECT_EQ(handler.message_type, c.type);
     EXPECT_EQ(handler.message_target, c.target_id);

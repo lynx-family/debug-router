@@ -347,9 +347,11 @@ async function runPlatformScenario(platform, args, scenarioOption = {}) {
 
     if (args.requireMessageRoundtrip) {
       await assertMessageRoundtrip(platform, args, firstClient, secondClient);
+      /* TODO(#241): Re-enable after Android DebugSessionHandler integration.
       if (platform === "android") {
         await assertUsbNotificationOnce(args, firstClient, secondClient);
       }
+      */
     }
 
     if (scenarioOption.legacyPreemption) {

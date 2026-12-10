@@ -200,6 +200,8 @@ class DebugRouterCore : public MessageTransceiverDelegate {
   void DispatchGlobalSessionMessage(const MessageTransceiverPtr &source,
                                     const std::string &type,
                                     const std::string &message);
+  void DispatchLegacyCDPMessage(const MessageTransceiverPtr &source,
+                                int32_t target_id, const std::string &message);
   processor::CreateSessionResult CreateSession(
       const MessageTransceiverPtr &source, int32_t target_id);
   void DestroySession(const MessageTransceiverPtr &source, int32_t session_id);
