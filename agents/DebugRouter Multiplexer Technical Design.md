@@ -107,6 +107,7 @@ Connector-side daemon client and mirror objects:
 Daemon side:
 
 - `debug_router_connector/src/multiplexer/daemon/entry.ts`
+- `debug_router_connector/src/multiplexer/daemon/bootstrap.ts`
 - `debug_router_connector/src/multiplexer/daemon/MultiplexerDaemonHost.ts`
 - `debug_router_connector/src/multiplexer/daemon/MemoizedQueryTable.ts`
 - `debug_router_connector/src/multiplexer/daemon/MultiplexerControlServer.ts`
@@ -144,14 +145,14 @@ Caller process
     MultiplexerDaemonClient  ── fixed endpoint ─────────> MultiplexerControlServer
 
 Multiplexer daemon process
-  daemon/entry.ts
+  daemon/entry.ts → daemon/bootstrap.ts
     MultiplexerDaemonHost
       MultiplexerControlServer
       PhysicalConnector ── USB ── SDK runtime / device
       WebSocketController ── WiFi / Driver frontend
 ```
 
-The Multiplexer daemon is a process boundary, not an additional object layer. `entry.ts` adapts process startup and termination to one `MultiplexerDaemonHost`; Host composes and owns the control, physical, WebSocket, routing, and compatibility resources used by that process.
+The daemon runs in its own process. `entry.ts` passes the command-line arguments to `bootstrap.ts`, which starts one `MultiplexerDaemonHost` and handles process termination. Host owns the control, physical, WebSocket, routing, and compatibility resources used by that process.
 
 Connector processes no longer directly own real device watchers or SDK runtime/WebSocket connections. USB physical connections exist only in daemon-side `MultiplexerDaemonHost -> PhysicalConnector`, while daemon-side `WebSocketController` owns WiFi runtime and Driver frontend connections. Connector processes maintain local `MultiplexerDevice`, `MultiplexerUsbClient`, and `MultiplexerWebSocketClient` mirrors; WebSocket mirrors and events are exposed only to control clients that called `startWSServer()`.
 
@@ -250,7 +251,7 @@ healthCheckTimeout = 500ms
 spawnLockStaleTimeout = startupTimeout + replacementTimeout + 1000ms
 ```
 
-Manager starts `multiplexer/daemon/entry.js` as a detached child process. A process marker derived from the Multiplexer data directory lets Manager identify the daemon during replacement or stale cleanup, but it is not part of the daemon's runtime protocol or Host configuration. Entry receives only the configuration required to construct Host, such as the control endpoint, protocol version, physical connection options, WebSocket settings, trace settings, and idle policy.
+Manager starts `multiplexer/daemon/entry.js` as a detached child process. A process marker derived from the Multiplexer data directory lets Manager identify the daemon during replacement or stale cleanup, but it is not part of the daemon's runtime protocol or Host configuration. The script receives only the configuration required to construct Host, such as the control endpoint, protocol version, physical connection options, WebSocket settings, trace settings, and idle policy.
 
 Daemon standard input is ignored while stdout and stderr inherit the spawning Connector's streams, independently of `enableDebugMode`. Routine lifecycle, discovery, and routing diagnostics use `debug`, including physical `disableAllClients`, disabled ownership coordination, and daemon-side WebSocket availability. Disabling automatic discovery with `DriverAutoFindClientsEnv=false` and selecting a fallback address from multiple IPv4 interfaces retain `warn`. High-volume diagnostics such as pending-route timeouts, dropped runtime responses, stopped memoized-query retries, and individual TCP probe timeouts also use `debug`. Connection, control transport, device/client operation, report forwarding, filesystem, and ownership failures retain their original `warn` or `error` levels. Daemon startup and process failures, ADB unavailability, and client ID overflow retain `error`. Public Connector facade calls that are ignored or unsupported, ignored connection trace output configuration, and sends skipped because WebSocket is disabled or not started retain `warn` so callers can see that the requested operation did not take effect. The warning about `enableDebugMode` replacing the shared daemon also remains visible. Android device creation failures and connection trace failures or missing output configuration retain `warn`. Log-level changes do not alter thrown errors, RPC failures, error events, or timeout rejections.
 
@@ -262,15 +263,12 @@ Debug-only stop and replacement share `stopDaemonForDebugging(withRespawn = fals
 
 ## 7. Daemon Process and Host
 
-`entry.ts` is the adapter between process lifecycle and the daemon runtime. It parses Manager-provided configuration, installs daemon-local dependencies, constructs one `MultiplexerDaemonHost`, starts it, and coordinates process termination when Host or the operating environment requests shutdown.
-
-The responsibility boundary is:
+For custom bundles, resolve `@lynx-js/debug-router-connector/multiplexer/daemon` as a separate build entry and pass its output path as `multiplexerDaemonEntry`. Loading the script starts the daemon immediately, so keep it out of the caller’s main bundle. The script works even when the bundler wraps it in another module.
 
 1. `MultiplexerDaemonManager` decides whether a daemon must be reused, started, replaced, or force-stopped.
-2. `entry.ts` owns process construction and termination, and translates process-level configuration into one Host configuration.
-3. `MultiplexerDaemonHost` owns startup, shutdown, and all runtime resources inside the daemon process.
-
-There is no separate `MultiplexerDaemon` lifecycle wrapper. Host options are provided once at construction, and `host.start()` only activates the resources represented by that configuration. Host-requested idle or explicit shutdown is routed back to entry, which stops Host before ending the process.
+2. `entry.ts` reads the process arguments, invokes the startup function, and reports startup failures.
+3. `bootstrap.ts` parses the arguments, creates one Host, installs cleanup handlers, and starts the Host. Importing this module alone does not start the daemon.
+4. `MultiplexerDaemonHost` owns the runtime resources. On an idle timeout or explicit shutdown, it calls the cleanup handler in `bootstrap.ts`, which stops the Host before exiting the process.
 
 `MultiplexerControlServer` and `WebSocketController` both accept the concrete `MultiplexerDaemonHost` type now that the facade migration is complete. They delegate device/runtime access and message routing directly to the daemon Host.
 
@@ -299,9 +297,9 @@ Host lifecycle status is `uninitialized` before startup, `ready` after startup c
 
 ### 8.1 Transport and First-message Handshake
 
-The internal control plane uses Node.js `node:net`. Because a socket is a byte stream rather than a message transport, every JSON message is framed as the four ASCII bytes `$MUX`, a four-byte unsigned big-endian payload length, and that many UTF-8 JSON bytes. The transport uses `bufferpack` to encode and decode the header. While reading, it advances through interference bytes until it finds `$MUX`, then parses the length and payload; a header split across socket chunks remains buffered for the next read. The default maximum payload is 16 MiB and the maximum accumulated receive buffer is 32 MiB. Zero-length payloads, oversized frames/buffers, invalid JSON, and EOF with an incomplete frame close the transport with a diagnostic error.
+The internal control plane uses Node.js `node:net`. Because a socket is a byte stream rather than a message transport, every JSON message is framed as the four ASCII bytes `$MUX`, a four-byte unsigned big-endian payload length, and that many UTF-8 JSON bytes. The transport uses Node.js `Buffer` to encode and decode the header. While reading, it advances through interference bytes until it finds `$MUX`, then parses the length and payload; a header split across socket chunks remains buffered for the next read. The default maximum payload is 16 MiB and the maximum accumulated receive buffer is 32 MiB. Zero-length payloads, oversized frames/buffers, invalid JSON, and EOF with an incomplete frame close the transport with a diagnostic error.
 
-`MultiplexerControlTransport.send()` writes one complete frame with `socket.write()` and returns a boolean instead of throwing send errors. `true` means the frame was accepted for writing, including when buffered under backpressure; it does not confirm delivery. Non-serializable messages and oversized outgoing frames return `false` without closing the connection. Other send failures destroy the transport and preserve the error for close listeners. Callers stop success-dependent work when sending fails; client RPCs reject failed outgoing requests immediately, while fatal transport failures reject other pending requests through the close listener. It intentionally does not add an application-level write queue or a separate pause/resume backpressure state machine; ordering and system buffering are provided by `net.Socket`, while the control protocol enforces bounded frame and receive-buffer sizes.
+`MultiplexerControlTransport.send()` writes one complete frame with `socket.write()` and returns a boolean instead of throwing send errors. `true` means the frame was accepted for writing, including when buffered under backpressure; it does not confirm delivery. Non-serializable messages and oversized outgoing frames return `false` without closing the connection. Other send failures destroy the transport and preserve the error for close listeners. Callers stop success-dependent work when sending fails; client RPCs reject failed outgoing requests immediately, while fatal transport failures reject other pending requests through the close listener. Before writing, the transport checks the socket’s queued bytes (`writableLength`) plus the full frame size, including the 8-byte header. If the total would exceed the write-buffer limit (64 MiB by default, configurable through `maxWriteBufferSize`), it rejects the frame and closes only that control connection with `write-buffer-too-large`. Each socket uses its own Node.js write queue.
 
 Register requires `reportServiceEnabled: boolean`; missing or non-boolean values are rejected. Each Connector repeats its flag on reconnect. The server sends `register-response` before Host replays snapshots or drains reports, so the client can install normal event handling first.
 
@@ -860,7 +858,7 @@ Host idle detection only counts two upper-layer consumers:
 1. Registered local control socket connections, meaning connector API users.
 2. WebSocket frontends whose type is `Driver`.
 
-When both counts are 0, Host starts the idle timer. When the timer expires, Host requests process shutdown through the handler installed by entry. Entry stops Host and then exits the daemon process. If a new control connection or Driver frontend connects during the idle window, the timer is cancelled.
+When both counts are 0, Host starts the idle timer. When the timer expires, Host requests process shutdown through the handler installed by `bootstrap.ts`. The handler stops Host and then exits the daemon process. If a new control connection or Driver frontend connects during the idle window, the timer is cancelled.
 
 WiFi runtime/app connections are not consumers for idle ownership. Connecting, disconnecting, or continuing to use a phone over WiFi does not cancel or restart the idle timer; without a Connector control client or Driver frontend, the daemon exits after the configured timeout and closes the shared WebSocket server as part of `stop()`.
 
@@ -868,7 +866,7 @@ If `multiplexerDaemonIdleTimeout` is negative, Host does not enable idle auto-sh
 
 ### 13.3 Daemon Replacement/Yield
 
-When a connector finds an idle outdated daemon or an unhealthy daemon that must be replaced, Manager identifies every matching process through the data directory's daemon marker. With zero or one match it requests graceful shutdown through the control protocol when possible; Host forwards that request to entry, which stops Host-owned resources and exits the process. Multiple matches are ambiguous, so Manager bypasses graceful RPC and force-stops every live match. If a single graceful shutdown cannot complete, Manager also falls back to process-level termination. Stale endpoint artifacts are cleaned even when no pid is found. An outdated daemon with an active Connector or Driver frontend is not stopped automatically. This flow does not rely on a daemon-owned discovery or runtime lock file.
+When a connector finds an idle outdated daemon or an unhealthy daemon that must be replaced, Manager identifies every matching process through the data directory's daemon marker. With zero or one match it requests graceful shutdown through the control protocol when possible. Host forwards that request to the cleanup handler in `bootstrap.ts`, which stops Host-owned resources and exits the process. Multiple matches are ambiguous, so Manager bypasses graceful RPC and force-stops every live match. If a single graceful shutdown cannot complete, Manager also falls back to process-level termination. Stale endpoint artifacts are cleaned even when no pid is found. An outdated daemon with an active Connector or Driver frontend is not stopped automatically. This flow does not rely on a daemon-owned discovery or runtime lock file.
 
 ### 13.4 Unknown Response ID
 
@@ -918,7 +916,7 @@ Protocol compatibility rules:
 2. `connectDevices()` triggers `daemonClient.connect()`.
 3. Health probe cannot reach the fixed endpoint, so Manager acquires `spawn.lock`.
 4. Manager spawns detached daemon entry.
-5. Entry constructs and starts Host; Host starts the control server at the fixed endpoint without holding a runtime lock.
+5. `bootstrap.ts` constructs and starts Host. Host starts the control server at the fixed endpoint without holding a runtime lock.
 6. Connector sends `register`, receives `register-response`, and then receives the initial `snapshot`.
 7. Facade uses the `connectDevices` RPC to ask Host to start physical device discovery.
 

@@ -19,7 +19,7 @@ import { DeviceOS } from "../../utils/type";
 import { getAdbToolPath } from "../../utils/adb.validator";
 import ForwardCommand from "@devicefarmer/adbkit/dist/src/adb/command/host-serial/forward";
 import ListForwardsCommand from "@devicefarmer/adbkit/dist/src/adb/command/host-serial/listforwards";
-import { withAdbConnection } from "../../utils/adb.connection";
+import { RemoteAdbClient, withAdbConnection } from "../../utils/adb.connection";
 import { AdbHealthGuard } from "./AdbHealthGuard";
 
 export default class AndroidDevice extends BaseDevice {
@@ -164,36 +164,36 @@ export default class AndroidDevice extends BaseDevice {
 
   async adbForwardRemove(device: DeviceClient) {
     defaultLogger.debug("adbForwardRemove");
-    return new Promise<void>(async (resolve, reject) => {
-      const forwards: Forward[] = await withAdbConnection(
-        () => this.adb.connection(),
-        (connection) =>
-          new ListForwardsCommand(connection).execute(this.serial),
-      );
-      for (let i = 0; i < forwards.length; i++) {
-        if (forwards[i].serial !== this.serial) continue;
-        const local = forwards[i].local;
-        const remote = forwards[i].remote;
-        const remotePort = parseInt(remote.replace(/^tcp:/, ""), 10);
-        if (this.remotePorts.includes(remotePort)) {
-          const adbToolPath = getAdbToolPath();
-          let adbPath =
-            adbToolPath + (process.platform !== "win32" ? "/adb" : "/adb.exe");
-          if (adbToolPath === null) {
-            adbPath = process.platform !== "win32" ? "adb" : "adb.exe";
-          }
-          const shellCmd = `${adbPath} -H ${this.adb.options.host} -P ${this.adb.options.port} -s ${this.serial} forward --remove ${local}`;
-          defaultLogger.debug(shellCmd);
-          const result = await this.exeCmd(shellCmd);
-          defaultLogger.debug(result);
-        } else {
-          defaultLogger.debug(
-            "not remove forward:" + local + ". for not used by connector",
-          );
-        }
+    const forwards: Forward[] = await withAdbConnection(
+      () => this.adb.connection(),
+      (connection) => new ListForwardsCommand(connection).execute(this.serial),
+    );
+    for (const { serial, local, remote } of forwards) {
+      if (serial !== this.serial) continue;
+      const remotePort = parseInt(remote.replace(/^tcp:/, ""), 10);
+      if (!this.remotePorts.includes(remotePort)) {
+        defaultLogger.debug(
+          "not remove forward:" + local + ". for not used by connector",
+        );
+        continue;
       }
-      resolve();
-    });
+      if (this.adb instanceof RemoteAdbClient) {
+        await this.adb.removeForward(serial, local).catch((error) => {
+          defaultLogger.debug("remove forward failed:" + error);
+        });
+        continue;
+      }
+      const adbToolPath = getAdbToolPath();
+      let adbPath =
+        adbToolPath + (process.platform !== "win32" ? "/adb" : "/adb.exe");
+      if (adbToolPath === null) {
+        adbPath = process.platform !== "win32" ? "adb" : "adb.exe";
+      }
+      const shellCmd = `${adbPath} -H ${this.adb.options.host} -P ${this.adb.options.port} -s ${this.serial} forward --remove ${local}`;
+      defaultLogger.debug(shellCmd);
+      const result = await this.exeCmd(shellCmd);
+      defaultLogger.debug(result);
+    }
   }
 
   async exeCmd(cmd: string) {

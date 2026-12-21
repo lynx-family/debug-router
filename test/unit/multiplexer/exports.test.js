@@ -3,6 +3,13 @@
 // LICENSE file in the root directory of this source tree.
 
 const assert = require("assert");
+const { spawnSync } = require("child_process");
+const { createRequire } = require("module");
+const path = require("path");
+
+const packageDir = path.resolve(__dirname, "../../../debug_router_connector");
+const fromPackage = createRequire(path.join(packageDir, "package.json"));
+const packageName = "@lynx-js/debug-router-connector";
 
 function keys(moduleExports) {
   return Object.keys(moduleExports).sort();
@@ -29,6 +36,40 @@ function assertNoInternalExports(moduleExports) {
 }
 
 describe("multiplexer public export indexes", function () {
+  it("resolves the standalone daemon script and legacy entry paths", function () {
+    const script = fromPackage.resolve(`${packageName}/multiplexer/daemon`);
+    const legacy = `${packageName}/dist/cjs/src/multiplexer/daemon/entry`;
+    assert.strictEqual(script, fromPackage.resolve(`${legacy}.js`));
+    assert.strictEqual(script, fromPackage.resolve(legacy));
+
+    // HDT bundles the TypeScript entry resolved from the Driver's dependencies.
+    const source = "src/multiplexer/daemon/entry.ts";
+    assert.strictEqual(
+      fromPackage.resolve(`${packageName}/${source}`),
+      path.join(packageDir, source)
+    );
+    assert.strictEqual(
+      fromPackage(`${packageName}/package.json`).name,
+      packageName
+    );
+  });
+
+  it("runs the daemon entry when loaded by a wrapper", function () {
+    const script = fromPackage.resolve(`${packageName}/multiplexer/daemon`);
+    const result = spawnSync(
+      process.execPath,
+      ["-e", "require(process.argv[1])", script],
+      { encoding: "utf8", timeout: 5000 }
+    );
+
+    assert.ifError(result.error);
+    assert.strictEqual(result.status, 1);
+    assert.match(
+      result.stdout + result.stderr,
+      /Missing required multiplexer daemon option: controlEndpoint/
+    );
+  });
+
   it("connector index exposes only the DebugRouterConnector runtime facade", function () {
     const connector = require("../../../debug_router_connector/dist/cjs/src/connector");
 
@@ -62,7 +103,7 @@ describe("multiplexer public export indexes", function () {
   });
 
   it("package root keeps legacy public exports and adds multiplexer mirrors without daemon internals", function () {
-    const root = require("../../../debug_router_connector/dist/cjs/src");
+    const root = fromPackage(packageName);
 
     [
       "BaseDevice",

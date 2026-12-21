@@ -10,13 +10,13 @@ const rewire = require(require.resolve("rewire", {
   paths: [path.join(__dirname, "../../../../debug_router_connector")],
 }));
 
-const entryModule = rewire(
+const bootstrapModule = rewire(
   path.join(
     __dirname,
-    "../../../../debug_router_connector/dist/cjs/src/multiplexer/daemon/entry"
+    "../../../../debug_router_connector/dist/cjs/src/multiplexer/daemon/bootstrap"
   )
 );
-const { parseEntryOption, startMultiplexerDaemonEntry } = entryModule;
+const { parseEntryOption, startMultiplexerDaemonEntry } = bootstrapModule;
 const {
   getDriverReportService,
   setDriverReportService,
@@ -64,7 +64,7 @@ function stubProcessExit() {
 }
 
 function replaceDaemonHostCtor() {
-  const hostImport = entryModule.__get__("MultiplexerDaemonHost_1");
+  const hostImport = bootstrapModule.__get__("MultiplexerDaemonHost_1");
   const original = hostImport.MultiplexerDaemonHost;
   hostImport.MultiplexerDaemonHost = FakeDaemonHost;
   return () => (hostImport.MultiplexerDaemonHost = original);
@@ -95,7 +95,7 @@ function stubProcessOnce() {
   };
 }
 
-describe("multiplexer daemon entry", function () {
+describe("multiplexer daemon bootstrap", function () {
   let tempDir;
 
   beforeEach(function () {
@@ -234,7 +234,7 @@ describe("multiplexer daemon entry", function () {
         enableWebSocket: true,
         physicalConnectorOption: { enableAndroid: true },
       });
-      const createDaemonHost = entryModule.__get__("createDaemonHost");
+      const createDaemonHost = bootstrapModule.__get__("createDaemonHost");
       const host = createDaemonHost(option);
       assert.deepStrictEqual(FakeDaemonHost.instances[0].option, {
         controlEndpoint: option.controlEndpoint,
@@ -264,7 +264,7 @@ describe("multiplexer daemon entry", function () {
     const restoreHost = replaceDaemonHostCtor();
     const processOnce = stubProcessOnce();
     const processExit = stubProcessExit();
-    const restoreTimers = entryModule.__set__("promises_1", {
+    const restoreTimers = bootstrapModule.__set__("promises_1", {
       // The exit must happen even while the timeout promise remains pending.
       setTimeout: () => new Promise(() => {}),
     });
@@ -318,7 +318,7 @@ describe("multiplexer daemon entry", function () {
       const processExit = stubProcessExit();
       const originalExitCode = process.exitCode;
       const timers = [];
-      const restoreTimers = entryModule.__set__("promises_1", {
+      const restoreTimers = bootstrapModule.__set__("promises_1", {
         setTimeout(delay) {
           return new Promise((resolve) => {
             timers.push({ callback: resolve, delay });
@@ -332,7 +332,7 @@ describe("multiplexer daemon entry", function () {
           host.stopCalls++;
           return new Promise(() => {});
         };
-        entryModule.__get__("registerProcessCleanup")(host);
+        bootstrapModule.__get__("registerProcessCleanup")(host);
         if (trigger === "idle") {
           void host.idleHandler();
         } else if (trigger === "shutdown") {
@@ -382,14 +382,14 @@ describe("multiplexer daemon entry", function () {
       const processOnce = stubProcessOnce();
       const processExit = stubProcessExit();
       const originalExitCode = process.exitCode;
-      const restoreTimers = entryModule.__set__("promises_1", {
+      const restoreTimers = bootstrapModule.__set__("promises_1", {
         setTimeout: () => new Promise(() => {}),
       });
       try {
         process.exitCode = exitCode;
         FakeDaemonHost.stopError = stopError;
         const host = new FakeDaemonHost({});
-        entryModule.__get__("registerProcessCleanup")(host);
+        bootstrapModule.__get__("registerProcessCleanup")(host);
         processOnce.registrations
           .find((entry) => entry.event === "beforeExit")
           .handler();

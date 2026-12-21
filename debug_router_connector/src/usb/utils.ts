@@ -2,22 +2,15 @@
 // Licensed under the Apache License Version 2.0 that can be found in the
 // LICENSE file in the root directory of this source tree.
 
-// @ts-ignore
-import * as utf8 from "utf8";
-// @ts-ignore
-import * as bufferpack from "bufferpack";
-
 export function packMessage(data: any): Buffer {
-  const enc = utf8.encode(JSON.stringify(data));
-  const packed_data = bufferpack.pack(`! I I I I I ${enc.length}s`, [
-    1,
-    101,
-    0,
-    enc.length + 4,
-    enc.length,
-    enc,
-  ]);
-  return packed_data;
+  const payload = Buffer.from(JSON.stringify(data), "utf8");
+  const header = Buffer.alloc(20);
+  header.writeUInt32BE(1, 0);
+  header.writeUInt32BE(101, 4);
+  header.writeUInt32BE(0, 8);
+  header.writeUInt32BE(payload.length + 4, 12);
+  header.writeUInt32BE(payload.length, 16);
+  return Buffer.concat([header, payload]);
 }
 
 export function buildClientId(clientInfo: {

@@ -7,6 +7,9 @@ const rewire = require("../../../debug_router_connector/node_modules/rewire");
 const {
   Adb,
 } = require("../../../debug_router_connector/node_modules/@devicefarmer/adbkit");
+const {
+  getAdbInstance,
+} = require("../../../debug_router_connector/dist/cjs/src/utils/adb.validator");
 
 describe("Android ADB forward isolation", function () {
   let module, AndroidDevice, servers, sockets, restoreMath;
@@ -66,6 +69,12 @@ describe("Android ADB forward isolation", function () {
             )
             .join("");
           socket.end("OKAY" + frame(list));
+          return;
+        }
+        const remove = /^host-serial:(.*):killforward:(tcp:\d+)$/.exec(command);
+        if (remove && forwards.get(remove[2])?.serial === remove[1]) {
+          forwards.delete(remove[2]);
+          socket.end("OKAYOKAY");
           return;
         }
         const match = /^host-serial:(.*):forward:(norebind:)?(tcp:\d+);(tcp:\d+)$/.exec(
@@ -153,6 +162,33 @@ describe("Android ADB forward isolation", function () {
       commands[0].endsWith(
         ` -H 127.0.0.1 -P ${server.adb.options.port} -s ${serial} forward --remove tcp:19502`
       )
+    );
+  });
+
+  it("cleans up remote SDK forwards without invoking a local adb binary", async () => {
+    const serial = "phone";
+    const server = await fakeAdb(
+      new Map([
+        ["tcp:19501", { serial: "other", remote: "tcp:8901" }],
+        ["tcp:19502", { serial, remote: "tcp:8901" }],
+        ["tcp:19503", { serial, remote: "tcp:9222" }],
+      ])
+    );
+    const client = await getAdbInstance({
+      host: "adb.example.org",
+      port: server.adb.port,
+    });
+    // Resolve only this client to the test server, keeping its remote host.
+    client.options.family = 4;
+    client.options.lookup = (host, options, done) => done(null, "127.0.0.1", 4);
+    const value = new AndroidDevice({}, serial, "cloud", client);
+    const commands = [];
+    value.exeCmd = async (command) => commands.push(command);
+    await value.adbForwardRemove(client.getDevice(serial));
+    assert.deepStrictEqual(commands, []);
+    assert.deepStrictEqual(
+      [...server.forwards.keys()],
+      ["tcp:19501", "tcp:19503"]
     );
   });
 });

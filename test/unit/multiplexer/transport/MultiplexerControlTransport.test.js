@@ -6,6 +6,7 @@ const assert = require("assert");
 const { EventEmitter } = require("events");
 
 const {
+  DEFAULT_MULTIPLEXER_CONTROL_MAX_WRITE_BUFFER_SIZE,
   MultiplexerControlTransport,
 } = require("../../../../debug_router_connector/dist/cjs/src/multiplexer/transport/MultiplexerControlTransport");
 
@@ -16,6 +17,7 @@ class FakeSocket extends EventEmitter {
   constructor() {
     super();
     this.writable = true;
+    this.writableLength = 0;
     this.destroyed = false;
     this.writes = [];
     this.writeResult = true;
@@ -253,6 +255,53 @@ describe("MultiplexerControlTransport", function () {
     assert.strictEqual(transport.send({ id: 1 }), true);
     assert.strictEqual(transport.closed, false);
     assert.deepStrictEqual(socket.writes, [frame({ id: 1 })]);
+  });
+
+  it("accepts the exact write limit and closes before exceeding it by one byte", function () {
+    const socket = new FakeSocket();
+    const transport = new MultiplexerControlTransport(socket);
+    const message = { text: "调试📱" };
+    const packet = frame(message);
+    let closeError;
+    transport.onClose((error) => {
+      closeError = error;
+    });
+
+    socket.writeResult = false;
+    socket.writableLength =
+      DEFAULT_MULTIPLEXER_CONTROL_MAX_WRITE_BUFFER_SIZE - packet.length;
+    assert.strictEqual(transport.send(message), true);
+    assert.strictEqual(transport.closed, false);
+
+    socket.writableLength++;
+    assert.strictEqual(transport.send(message), false);
+    assert.deepStrictEqual(socket.writes, [packet]);
+    assert.strictEqual(transport.closed, true);
+    assert.strictEqual(closeError.code, "write-buffer-too-large");
+  });
+
+  it("uses a configured write buffer limit", function () {
+    const socket = new FakeSocket();
+    const transport = new MultiplexerControlTransport(socket, {
+      maxWriteBufferSize: 1024,
+    });
+    const message = { id: 1 };
+    const packet = frame(message);
+    let closeError;
+    transport.onClose((error) => {
+      closeError = error;
+    });
+
+    socket.writeResult = false;
+    socket.writableLength = 1024 - packet.length;
+    assert.strictEqual(transport.send(message), true);
+    assert.strictEqual(transport.closed, false);
+
+    socket.writableLength++;
+    assert.strictEqual(transport.send(message), false);
+    assert.deepStrictEqual(socket.writes, [packet]);
+    assert.strictEqual(transport.closed, true);
+    assert.strictEqual(closeError.code, "write-buffer-too-large");
   });
 
   it("closes non-writable sockets and preserves synchronous write errors", function () {

@@ -12,7 +12,7 @@ const {
 
 const {
   parseEntryOption,
-} = require("../../../../debug_router_connector/dist/cjs/src/multiplexer/daemon/entry");
+} = require("../../../../debug_router_connector/dist/cjs/src/multiplexer/daemon/bootstrap");
 const {
   MultiplexerDaemonHost,
 } = require("../../../../debug_router_connector/dist/cjs/src/multiplexer/daemon/MultiplexerDaemonHost");
