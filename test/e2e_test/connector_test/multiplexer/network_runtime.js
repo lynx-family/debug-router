@@ -104,7 +104,7 @@ async function main() {
       );
       assert.strictEqual(JSON.parse(response).result.params.marker, marker);
     };
-    await Promise.all([roundTrip(first, "first"), roundTrip(peer, "peer")]);
+    await Promise.all([roundTrip(first, "first"), roundTrip(peer, "调试📱")]);
     console.log("[multiplexer-network-runtime-e2e] message routing passed");
     await first.watchNetworkDeviceAtIp({ ip: "127.0.0.3" });
     await waitFor(

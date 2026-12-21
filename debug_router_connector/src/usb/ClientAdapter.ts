@@ -4,8 +4,6 @@
 
 import * as net from "net";
 // @ts-ignore
-import * as bufferpack from "bufferpack";
-// @ts-ignore
 import { getTunnel } from "../../third_party/usbmux/lib/usbmux";
 import { packMessage } from "./utils";
 import {
@@ -126,12 +124,7 @@ export default class ClientAdapter {
         break;
       }
 
-      const header = bufferpack.unpack("! I I I I I", this.buffer, this.offset);
-      if (!header) {
-        break;
-      }
-
-      const size = header[4];
+      const size = this.buffer.readUInt32BE(this.offset + 16);
       if (size + this.usbmuxdPacketHeaderLength <= length) {
         const receivedBuffer = this.buffer.toString(
           "utf8",
