@@ -2,11 +2,13 @@
 // Licensed under the Apache License, Version 2.0.
 
 import { Adb, Client as ADBClient } from "@devicefarmer/adbkit";
-import AdbConnection from "@devicefarmer/adbkit/dist/src/adb/connection";
 import TransportCommand from "@devicefarmer/adbkit/dist/src/adb/command/host/transport";
 import ShellCommand from "@devicefarmer/adbkit/dist/src/adb/command/host-transport/shell";
 import { Socket } from "net";
-import { disposeAdbConnection } from "../../utils/adb.connection";
+import {
+  createAdbConnection,
+  disposeAdbConnection,
+} from "../../utils/adb.connection";
 import { defaultLogger } from "../../utils/logger";
 import type { ConnectorError } from "../../utils/type";
 
@@ -127,7 +129,7 @@ export class AdbHealthGuard {
 
   private async shell(command: string, signal: AbortSignal): Promise<string> {
     if (signal.aborted) throw new Error("ADB probe cancelled");
-    const connection = new AdbConnection(this.adb.options);
+    const connection = createAdbConnection(this.adb.options);
     // Parser/readAll handles command failures. Retain a listener between stages
     // as adbkit also emits unhandled socket errors on the connection itself.
     connection.on("error", () => {});

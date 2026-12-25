@@ -3,14 +3,10 @@
 // LICENSE file in the root directory of this source tree.
 
 import child_process, { ExecException } from "child_process";
-import { createWriteStream, ensureDir, remove, copy } from "fs-extra";
 import { dirname, join } from "path";
 import { defaultLogger } from "./logger";
-import Axios from "axios";
 import adb from "@devicefarmer/adbkit";
-
-import { Stream } from "stream";
-import * as unzip from "unzipper";
+import { isLocalAdbHost, RemoteAdbClient } from "./adb.connection";
 import fs from "fs";
 
 let adbPath: string | null = null;
@@ -18,6 +14,10 @@ let adbPath: string | null = null;
 export async function getAdbInstance(adbOption: any) {
   const host = adbOption?.host ?? "127.0.0.1";
   const port = adbOption?.port ?? 5037;
+
+  if (!isLocalAdbHost(host)) {
+    return new RemoteAdbClient({ host, port });
+  }
 
   const validator = new AdbValidator();
   const isValid = await validator.validate();
@@ -55,10 +55,11 @@ export function getAdbToolPath() {
   return null;
 }
 
-async function exeCmd(cmd: string) {
+async function exeCmd(cmd: string, ...args: string[]) {
   return new Promise<string>((resolve, reject) => {
-    child_process.exec(
+    child_process.execFile(
       cmd,
+      args,
       (error: ExecException | null, stdout: string, stderr: string) => {
         if (error == null) {
           resolve(stdout);
@@ -73,7 +74,7 @@ async function exeCmd(cmd: string) {
 export class AdbValidator {
   public async validate(): Promise<boolean> {
     try {
-      const stdout = await exeCmd("adb --version");
+      const stdout = await exeCmd("adb", "--version");
       defaultLogger.debug("adb tool info :" + stdout);
       return true;
     } catch (error) {
@@ -85,9 +86,8 @@ export class AdbValidator {
     const adb_tool_path = `${homeDir}/.DebugRouterConnector/adb-tool/adb`;
     if (fs.existsSync(dirname(adb_tool_path))) {
       defaultLogger.debug(adb_tool_path);
-      const cmd = adb_tool_path + " --version";
       try {
-        const stdout = await exeCmd(cmd);
+        const stdout = await exeCmd(adb_tool_path, "--version");
         defaultLogger.debug("adb tool info :" + stdout);
         adbPath = `${homeDir}/.DebugRouterConnector/adb-tool/`;
         return true;
@@ -119,31 +119,34 @@ export class AdbValidator {
     adbPath = join(dirname(path), "adb-tool");
 
     // only adb tool does not exist or adb tool broken will run this installation code
-    await ensureDir(dirname(path));
-    await ensureDir(adbPath);
-    const stream = createWriteStream(path);
-    ((await Axios.get(adbAddress, { responseType: "stream" }))
-      .data as Stream).pipe(stream);
-    await new Promise((resolve, reject) => {
-      stream.on("finish", resolve);
-      stream.on("error", reject);
-    });
+    await fs.promises.mkdir(adbPath, { recursive: true });
+    try {
+      await exeCmd(
+        "/usr/bin/curl",
+        "-q",
+        "-fsSL",
+        "--proto",
+        "=https",
+        "-o",
+        path,
+        adbAddress,
+      );
 
-    // unzip by unzipper
-    await fs
-      .createReadStream(path)
-      .pipe(unzip.Extract({ path: dirname(path) }))
-      .on("error", (err: any) => {
-        defaultLogger.debug(err);
-      })
-      .on("close", () => {
-        defaultLogger.debug("Extraction complete");
-      });
-
-    await remove(path);
-    await copy(`${tmpDir}/adb`, `${adbPath}/adb`);
-
-    fs.chmodSync(`${adbPath}/adb`, 0o777);
+      // Extract only adb with the system unzip command.
+      await exeCmd(
+        "/usr/bin/unzip",
+        "-qjo",
+        path,
+        "platform-tools/adb",
+        "-d",
+        tmpDir,
+      );
+      const bin = join(adbPath, "adb");
+      await fs.promises.rename(join(tmpDir, "adb"), bin);
+      await fs.promises.chmod(bin, 0o777);
+    } finally {
+      await fs.promises.rm(path, { force: true });
+    }
     defaultLogger.debug("ADB tool installed successfully!");
   }
 }

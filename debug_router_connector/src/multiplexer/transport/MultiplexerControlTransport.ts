@@ -3,20 +3,20 @@
 // LICENSE file in the root directory of this source tree.
 
 import type { Socket } from "net";
-// @ts-ignore
-import * as bufferpack from "bufferpack";
 import { defaultLogger } from "../../utils/logger";
 
-const FRAME_PREFIX = "$MUX";
-const FRAME_HEADER_FORMAT = "! 4s I";
-const FRAME_HEADER_SIZE = 8;
+const FRAME_PREFIX = Buffer.from("$MUX", "ascii");
+const FRAME_HEADER_SIZE = FRAME_PREFIX.length + 4;
 const CONTROL_TRANSPORT_END_TIMEOUT = 1000;
 export const DEFAULT_MULTIPLEXER_CONTROL_MAX_FRAME_SIZE = 16 * 1024 * 1024;
 export const DEFAULT_MULTIPLEXER_CONTROL_MAX_BUFFER_SIZE = 32 * 1024 * 1024;
+export const DEFAULT_MULTIPLEXER_CONTROL_MAX_WRITE_BUFFER_SIZE =
+  64 * 1024 * 1024;
 
 export type MultiplexerControlTransportOption = {
   maxFrameSize?: number;
   maxBufferSize?: number;
+  maxWriteBufferSize?: number;
 };
 
 export class MultiplexerControlTransportError extends Error {
@@ -33,6 +33,7 @@ export class MultiplexerControlTransport {
   private readonly socket: Socket;
   private readonly maxFrameSize: number;
   private readonly maxBufferSize: number;
+  private readonly maxWriteBufferSize: number;
   private connectListener: (() => void) | undefined;
   private messageListener: ((message: unknown) => void) | undefined;
   private readonly closeListeners = new Set<(error?: Error) => void>();
@@ -45,6 +46,9 @@ export class MultiplexerControlTransport {
       option.maxFrameSize ?? DEFAULT_MULTIPLEXER_CONTROL_MAX_FRAME_SIZE;
     this.maxBufferSize =
       option.maxBufferSize ?? DEFAULT_MULTIPLEXER_CONTROL_MAX_BUFFER_SIZE;
+    this.maxWriteBufferSize =
+      option.maxWriteBufferSize ??
+      DEFAULT_MULTIPLEXER_CONTROL_MAX_WRITE_BUFFER_SIZE;
 
     socket.on("connect", this.handleSocketConnect);
     socket.on("data", this.handleData);
@@ -89,10 +93,18 @@ export class MultiplexerControlTransport {
         throw new Error("Multiplexer control transport is not writable");
       }
 
-      const frame = bufferpack.pack(
-        `${FRAME_HEADER_FORMAT} ${payload.length}A`,
-        [FRAME_PREFIX, payload.length, payload],
-      );
+      const frameSize = FRAME_HEADER_SIZE + payload.length;
+      if (this.socket.writableLength + frameSize > this.maxWriteBufferSize) {
+        throw new MultiplexerControlTransportError(
+          "write-buffer-too-large",
+          `Multiplexer control write buffer would exceed ${this.maxWriteBufferSize} bytes`,
+        );
+      }
+
+      const frame = Buffer.alloc(frameSize);
+      FRAME_PREFIX.copy(frame);
+      frame.writeUInt32BE(payload.length, FRAME_PREFIX.length);
+      payload.copy(frame, FRAME_HEADER_SIZE);
       this.socket.write(frame);
       return true;
     } catch (error) {
@@ -191,11 +203,7 @@ export class MultiplexerControlTransport {
         return;
       }
 
-      const [, payloadLength] = bufferpack.unpack(
-        FRAME_HEADER_FORMAT,
-        this.buffer,
-        0,
-      );
+      const payloadLength = this.buffer.readUInt32BE(FRAME_PREFIX.length);
       if (payloadLength === 0) {
         const error = new MultiplexerControlTransportError(
           "invalid-frame",
