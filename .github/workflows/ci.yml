@@ -190,12 +190,26 @@ jobs:
           python3 test/unit_test/check_android_unittest.py
 
   ios-debugrouter-lib-build:
-    runs-on: lynx-darwin-14-medium
+    runs-on: lynx-darwin-15.6.1-medium
     env:
       POD_VERSION: 5.0.5
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
     steps:
       - name: Download Source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install Ruby runtime libraries
+        timeout-minutes: 10
+        env:
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: brew install gmp libyaml openssl@4
+      - name: Set up Ruby for CocoaPods
+        uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b # v1
+        with:
+          ruby-version: "3.3.14"
+          bundler: "2.3.27"
+      - name: Verify Ruby runtime libraries
+        run: ruby -ropenssl -rpsych -rmutex_m -e 'puts RUBY_VERSION; puts OpenSSL::OPENSSL_VERSION; p Psych.libyaml_version'
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 18
@@ -208,43 +222,72 @@ jobs:
           set -e
           git config --global url."https://github.com/".insteadOf "git@github.com:"
           pushd test/e2e_test/ios_example
-          root_dir=$(pwd) && SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk bundle install
+          xcodebuild -version
+          SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" bundle install
           bundle exec pod install --verbose --repo-update
-          xcodebuild clean -workspace DebugRouter.xcworkspace -scheme DebugRouter -configuration Debug
-          xcodebuild -workspace DebugRouter.xcworkspace -scheme DebugRouter -configuration Debug -arch arm64 -derivedDataPath iOSCoreBuild/DerivedData -sdk iphonesimulator
+          # Xcode 26 requires a newer deployment target for CI simulator builds.
+          xcodebuild clean build -workspace DebugRouter.xcworkspace -scheme DebugRouter -configuration Debug \
+            -derivedDataPath iOSCoreBuild/DerivedData -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 CODE_SIGNING_ALLOWED=NO
           popd
 
   ios-unittest-check:
-    runs-on: lynx-darwin-14-medium
+    runs-on: lynx-darwin-15.6.1-medium
     env:
       POD_VERSION: 5.0.5
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
     steps:
       - name: Download Source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install Ruby runtime libraries
+        timeout-minutes: 10
+        env:
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: brew install gmp libyaml openssl@4
+      - name: Set up Ruby for CocoaPods
+        uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b # v1
+        with:
+          ruby-version: "3.3.14"
+          bundler: "2.3.27"
+      - name: Verify Ruby runtime libraries
+        run: ruby -ropenssl -rpsych -rmutex_m -e 'puts RUBY_VERSION; puts OpenSSL::OPENSSL_VERSION; p Psych.libyaml_version'
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 18
       - uses: pnpm/action-setup@fe02b34f77f8bc703788d5817da081398fad5dd2 # v4.0.0
         with:
           version: 7.33.6
-      - name: Install Common Dependencies
-        uses: ./.github/actions/common-deps
       - name: Run the ios unittests check
         timeout-minutes: 12
         run: |-
-          source tools/envsetup.sh
           set -e
           git config --global url."https://github.com/".insteadOf "git@github.com:"
           pushd test/e2e_test/ios_example
-          root_dir=$(pwd) && SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk bundle install
+          xcodebuild -version
+          SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" bundle install
           bundle exec pod install --verbose --repo-update
-          xcodebuild clean -workspace DebugRouter.xcworkspace -scheme DebugRouter -configuration Debug
-          xcodebuild -showsdks | grep -Eo -m 1 "iphonesimulator([0-9]{1,}\.)+[0-9]{1,}" > sdk.txt
-          sdkVersion=$(awk '{ sub(/iphonesimulator/,""); print $0 }' sdk.txt)
-          echo $sdkVersion > sdk.txt
-          xcodebuild build-for-testing ARCHS=arm64 -workspace DebugRouter.xcworkspace -scheme DebugRouter_Tests -enableCodeCoverage YES -configuration Debug -sdk iphonesimulator$(cat sdk.txt) COMPILER_INDEX_STORE_ENABLE=NO -derivedDataPath iOSCoreBuild/DerivedData -dest"platform=iOS Simulator,OS=$(cat sdk.txt),name=iPhone 11" SYMROOT=`pwd`/Build/Products
-          chmod u+x xctestrunner
-          ./xctestrunner --xctestrun `pwd`/Build/Products/DebugRouter_Tests_iphonesimulator$(cat sdk.txt)-arm64.xctestrun --work_dir `pwd` --output_dir `pwd`/iOSCoreBuild/DerivedData simulator_test
+          # Use an installed iPhone from the newest available iOS runtime.
+          simulator_id=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          runtimes = [runtime for runtime in devices if ".iOS-" in runtime]
+          runtimes.sort(key=lambda runtime: tuple(map(int, runtime.rsplit("iOS-", 1)[1].split("-"))), reverse=True)
+          for runtime in runtimes:
+              for device in devices[runtime]:
+                  if device.get("isAvailable") and device["name"].startswith("iPhone"):
+                      print(device["udid"])
+                      sys.exit(0)
+          sys.exit("No available iPhone simulator; install an iOS runtime in Xcode")
+          ')
+          echo "Testing on simulator $simulator_id"
+          xcodebuild clean test -workspace DebugRouter.xcworkspace -scheme DebugRouter-Example \
+            -enableCodeCoverage YES -configuration Debug -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=$simulator_id" \
+            -derivedDataPath iOSCoreBuild/DerivedData \
+            IPHONEOS_DEPLOYMENT_TARGET=15.0 CODE_SIGNING_ALLOWED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO
           popd
 
   harmony-har-build:
@@ -346,10 +389,13 @@ jobs:
           version: 7.33.6
       - name: Build debug-router-connector
         timeout-minutes: 3
+        env:
+          # Keep this job's npm writes out of the shared runner home cache.
+          npm_config_cache: ${{ runner.temp }}/npm-cache-${{ github.run_id }}-${{ github.run_attempt }}-connector
         run: |-
           set -e
           pushd debug_router_connector/
-          npm install
+          npm ci
           npm run build
           ls -al
           popd
