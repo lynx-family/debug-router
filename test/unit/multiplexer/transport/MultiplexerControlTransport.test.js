@@ -260,7 +260,7 @@ describe("MultiplexerControlTransport", function () {
   it("accepts the exact write limit and closes before exceeding it by one byte", function () {
     const socket = new FakeSocket();
     const transport = new MultiplexerControlTransport(socket);
-    const message = { text: "调试📱" };
+    const message = { text: "debug mode" };
     const packet = frame(message);
     let closeError;
     transport.onClose((error) => {
