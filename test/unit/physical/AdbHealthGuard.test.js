@@ -340,7 +340,9 @@ describe("Android ADB connection guard", function () {
     pending.resolve("ready");
     assert.strictEqual(await result, "pause");
     assert.deepStrictEqual(ports, [8902]);
-    device.disconnect();
+    // This test injects an in-memory mapping without a running ADB server.
+    device.reconcileForwards = async () => device.forwardedPorts.clear();
+    await device.disconnect();
     assert.strictEqual(await device.checkClientPort(12001), "pause");
   });
 

@@ -12,6 +12,8 @@ import { getDriverReportService } from "../../report/interface/DriverReportServi
 import { WatchStatus } from "../WatchStatus";
 import { getAdbInstance } from "../../utils/adb.validator";
 
+type Discovery = { device?: AndroidDevice };
+
 export class AndroidDeviceManager extends DeviceManager {
   get host(): string {
     // Match the default host in getAdbInstance (src/utils/adb.validator.ts).
@@ -25,6 +27,7 @@ export class AndroidDeviceManager extends DeviceManager {
 
   private currentWatchStatus: WatchStatus = WatchStatus.StopWatching;
   private retryCount: number = 0;
+  private readonly discoveries = new Map<string, Discovery>();
   private tracker: any = null;
   private readonly adbOptions: any;
   private adbClient: ADBClient | null = null;
@@ -36,12 +39,13 @@ export class AndroidDeviceManager extends DeviceManager {
   private createDevice(
     adbClient: ADBClient,
     device: Device,
+    discovery: Discovery,
   ): Promise<AndroidDevice | undefined> {
     return new Promise(async (resolve, reject) => {
       try {
         const deviceClient = adbClient.getDevice(device.id);
         const props = await deviceClient.getProperties();
-        if (this.closed) {
+        if (this.closed || this.discoveries.get(device.id) !== discovery) {
           resolve(undefined);
           return;
         }
@@ -54,7 +58,13 @@ export class AndroidDeviceManager extends DeviceManager {
           adbClient,
           this.adbOptions?.host ?? "127.0.0.1",
         );
-        await androidLikeDevice.forwards();
+        discovery.device = androidLikeDevice;
+        try {
+          await androidLikeDevice.forwards();
+        } catch (error) {
+          await androidLikeDevice.disconnect();
+          throw error;
+        }
         resolve(androidLikeDevice);
       } catch (e: any) {
         const msg = "create device error:" + e?.message;
@@ -80,11 +90,25 @@ export class AndroidDeviceManager extends DeviceManager {
     });
   }
 
+  private cancelDiscovery(id: string) {
+    const discovery = this.discoveries.get(id);
+    this.discoveries.delete(id);
+    // Stop issuing new forwards immediately. The tracked registerDevice task
+    // awaits this same disconnect promise after the in-flight request settles.
+    void discovery?.device?.disconnect();
+  }
+
+  private cancelDiscoveries() {
+    for (const id of this.discoveries.keys()) this.cancelDiscovery(id);
+  }
+
   private unregisterAllAndroidDevice() {
+    this.cancelDiscoveries();
     this.unregisterManagedDevices();
   }
 
   protected stopWatching(): void {
+    this.cancelDiscoveries();
     this.currentWatchStatus = WatchStatus.StopWatching;
     this.tracker?.end();
     this.tracker = null;
@@ -168,7 +192,9 @@ export class AndroidDeviceManager extends DeviceManager {
                   deviceType: device.type,
                 });
               }
-              this.registerDevice(this.adbClient as ADBClient, device);
+              this.driver.trackDeviceTask(
+                this.registerDevice(this.adbClient as ADBClient, device),
+              );
             }
           });
 
@@ -189,8 +215,11 @@ export class AndroidDeviceManager extends DeviceManager {
                   deviceType: device.type,
                 });
               }
-              this.registerDevice(this.adbClient as ADBClient, device);
+              this.driver.trackDeviceTask(
+                this.registerDevice(this.adbClient as ADBClient, device),
+              );
             } else {
+              this.cancelDiscovery(device.id);
               if (this.driver.devices.has(device.id)) {
                 this.driver.traceRecorder?.recordDeviceUnplug(device.id, {
                   os: "Android",
@@ -211,6 +240,7 @@ export class AndroidDeviceManager extends DeviceManager {
               device_type: device.type,
               serial: device.id,
             });
+            this.cancelDiscovery(device.id);
             if (this.driver.devices.has(device.id)) {
               this.driver.traceRecorder?.recordDeviceUnplug(device.id, {
                 os: "Android",
@@ -253,7 +283,19 @@ export class AndroidDeviceManager extends DeviceManager {
     defaultLogger.debug(
       "start to create android device:" + JSON.stringify(deviceData),
     );
-    const androidDevice = await this.createDevice(adbClient, deviceData);
+    // A remove and a new add can both arrive while the old device is
+    // creating forwards. Never publish the obsolete discovery.
+    const id = deviceData.id;
+    if (this.discoveries.has(id) || this.driver.devices.has(id)) return;
+    const discovery: Discovery = {};
+    this.discoveries.set(id, discovery);
+    const androidDevice = await this.createDevice(
+      adbClient,
+      deviceData,
+      discovery,
+    );
+    const current = this.discoveries.get(id) === discovery;
+    if (current) this.discoveries.delete(id);
     if (!androidDevice) {
       defaultLogger.debug("androidDevice create failed");
       getDriverReportService()?.report("android_register_device_error", null, {
@@ -261,6 +303,9 @@ export class AndroidDeviceManager extends DeviceManager {
       });
       return;
     }
-    this.registerManagedDevice(androidDevice);
+    // A rejected discovery may already own ADB forwards.
+    if (!current || !this.tryRegisterManagedDevice(androidDevice)) {
+      await androidDevice.disconnect();
+    }
   }
 }

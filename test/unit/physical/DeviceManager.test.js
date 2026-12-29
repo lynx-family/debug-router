@@ -222,6 +222,40 @@ describe("Device manager shutdown", function () {
     });
   }
 
+  for (const event of ["remove", "change"]) {
+    it(`disposes a late Android discovery after ${event === "remove" ? "removal" : "going offline"} without losing its replacement`, async function () {
+      const connector = new PhysicalConnector();
+      const manager = new AndroidDeviceManager(connector, {});
+      const tracker = new EventEmitter();
+      tracker.end = () => {};
+      manager.adbClient = { trackDevices: async () => tracker };
+      const discoveries = [];
+      manager.createDevice = () =>
+        new Promise((resolve) => discoveries.push(resolve));
+      await manager.watchDevices();
+      await tick();
+
+      const old = device("phone");
+      const replacement = device("phone");
+      tracker.emit("add", { id: old.serial, type: "device" });
+      tracker.emit(event, { id: old.serial, type: "offline" });
+      tracker.emit("add", { id: replacement.serial, type: "device" });
+      assert.strictEqual(discoveries.length, 2);
+
+      // The first result arrives while the new discovery still owns the serial.
+      discoveries[0](old);
+      await tick();
+      assert.strictEqual(old.disconnects, 1);
+      assert.strictEqual(connector.devices.size, 0);
+      discoveries[1](replacement);
+      await tick();
+      assert.strictEqual(connector.devices.get(old.serial), replacement);
+      assert.strictEqual(replacement.disconnects, 0);
+      manager.close();
+      await connector.close();
+    });
+  }
+
   it("destroys iOS discovery sockets and tunnels and unregisters its devices", async function () {
     const connector = new PhysicalConnector();
     const manager = new IOSDeviceManager(connector);

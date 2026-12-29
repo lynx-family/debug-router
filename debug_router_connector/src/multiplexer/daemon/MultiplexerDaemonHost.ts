@@ -413,7 +413,11 @@ export class MultiplexerDaemonHost {
   private readonly handleDeviceConnected = (device: BaseDevice): void => {
     if (!this.legacyOwnershipAttached) return;
     if (!this.physicalConnector.manualConnect) {
-      void this.ensureClientWatcher(device.serial);
+      // An unavailable ADB server or malformed forward list must not turn
+      // automatic watcher startup into a fatal unhandled rejection.
+      void this.ensureClientWatcher(device.serial).catch((error) => {
+        defaultLogger.warn("Failed to start device watcher: " + String(error));
+      });
     }
     this.sendSnapshot();
   };

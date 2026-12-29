@@ -530,6 +530,31 @@ describe("PhysicalConnector", function () {
 });
 
 describe("PhysicalConnector dynamic managers", function () {
+  it("awaits Android forward cleanup even when the device was already removed", async () => {
+    const AndroidDevice = require("../../../debug_router_connector/dist/cjs/src/device/android/AndroidDevice")
+      .default;
+    const connector = createConnector();
+    const device = new AndroidDevice(connector, "phone", "Android", {});
+    let release;
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    device.releaseForwards = () => pending;
+    connector.registerDevice(device);
+    connector.unregisterDevice(device.serial);
+    assert.strictEqual(connector.devices.size, 0);
+
+    let stopped = false;
+    const closing = connector.close().then(() => {
+      stopped = true;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.strictEqual(stopped, false);
+    release();
+    await closing;
+    assert.strictEqual(stopped, true);
+  });
+
   it("propagates watcher failures so the Host can close and retry the manager", async function () {
     const NetworkDeviceManager = require("../../../debug_router_connector/dist/cjs/src/device/network/NetworkDeviceManager")
       .default;
