@@ -1676,6 +1676,35 @@ describe("MultiplexerDaemonHost", function () {
     ]);
   });
 
+  it("logs automatic watcher startup failures without an unhandled rejection", async function () {
+    const failure = new Error("ADB forward list unavailable");
+    const { host, physical } = createHost({
+      startWatchClientImpl: async () => {
+        throw failure;
+      },
+    });
+    const device = createDevice("device-1");
+    physical.devices.set(device.serial, device);
+    bindHostEvents(host);
+    const warnings = [];
+    defaultLogger.setOutput((level, ...parts) => {
+      if (level === "warn") warnings.push(parts.join(" "));
+    });
+    const unhandled = [];
+    const onRejection = (error) => {
+      if (error === failure) unhandled.push(error);
+    };
+    process.on("unhandledRejection", onRejection);
+    try {
+      physical.emit("device-connected", device);
+      await nextTick();
+      assert.deepStrictEqual(unhandled, []);
+      assert.ok(warnings.some((message) => message.includes(failure.message)));
+    } finally {
+      process.removeListener("unhandledRejection", onRejection);
+    }
+  });
+
   it("forwards concurrent device connection requests independently", async function () {
     const deferred = createDeferred();
     const physical = new FakePhysicalConnector({

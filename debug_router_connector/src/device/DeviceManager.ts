@@ -41,15 +41,20 @@ export abstract class DeviceManager {
   }
 
   protected registerManagedDevice(device: BaseDevice): void {
-    if (this.closed) {
+    if (!this.tryRegisterManagedDevice(device) && this.closed) {
       device.disconnect();
-      return;
     }
+  }
+
+  // Callers with asynchronous cleanup must dispose of rejected devices.
+  protected tryRegisterManagedDevice(device: BaseDevice): boolean {
+    if (this.closed) return false;
     const existing = this.driver.devices.get(device.serial);
-    if (existing && existing !== device) return;
+    if (existing && existing !== device) return false;
     // Track ownership before emitting device-connected: a listener may close us.
     this.managedDevices.set(device.serial, device);
     this.driver.registerDevice(device);
+    return true;
   }
 
   protected unregisterManagedDevice(serial: string): void {

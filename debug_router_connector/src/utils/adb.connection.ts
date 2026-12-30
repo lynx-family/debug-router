@@ -44,20 +44,26 @@ export class RemoteAdbClient extends Client {
   removeForward(serial: string, local: string): Promise<void> {
     return withAdbConnection(
       () => this.connection(),
-      async (connection) => {
-        connection.write(
-          Protocol.encodeData(`host-serial:${serial}:killforward:${local}`),
-        );
-        // The server acknowledges the transport and the removal separately.
-        for (let i = 0; i < 2; i++) {
-          const reply = await connection.parser.readAscii(4);
-          if (reply === Protocol.FAIL) return connection.parser.readError();
-          if (reply !== Protocol.OKAY) {
-            return connection.parser.unexpected(reply, "OKAY or FAIL");
-          }
-        }
-      },
+      (connection) => removeAdbForward(connection, serial, local),
     );
+  }
+}
+
+export async function removeAdbForward(
+  connection: AdbConnection,
+  serial: string,
+  local: string,
+): Promise<void> {
+  connection.write(
+    Protocol.encodeData(`host-serial:${serial}:killforward:${local}`),
+  );
+  // The server acknowledges the transport and the removal separately.
+  for (let i = 0; i < 2; i++) {
+    const reply = await connection.parser.readAscii(4);
+    if (reply === Protocol.FAIL) return connection.parser.readError();
+    if (reply !== Protocol.OKAY) {
+      return connection.parser.unexpected(reply, "OKAY or FAIL");
+    }
   }
 }
 

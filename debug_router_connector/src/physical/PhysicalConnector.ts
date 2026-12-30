@@ -59,6 +59,15 @@ export class PhysicalConnector {
   private usbRetryTime: number | undefined;
   private closed: boolean = false;
   private readonly devicesManager = new Set<DeviceManager>();
+  private readonly pendingDeviceTasks = new Set<Promise<void>>();
+
+  // Manager removal is synchronous. Keep track of outstanding ADB work even
+  // after the corresponding device is no longer in the registry.
+  trackDeviceTask(task: Promise<void>): void {
+    this.pendingDeviceTasks.add(task);
+    const done = () => this.pendingDeviceTasks.delete(task);
+    void task.then(done, done);
+  }
 
   constructor(traceRecorder: ConnectionTraceRecorder | null = null) {
     this.traceRecorder = traceRecorder;
@@ -243,7 +252,11 @@ export class PhysicalConnector {
       title: device.info.title,
     });
     this.devices.delete(serial);
-    device.disconnect(); // we'll only destroy upon replacement
+    if (device instanceof AndroidDevice) {
+      this.trackDeviceTask(device.disconnect());
+    } else {
+      device.disconnect();
+    }
     this.emit("device-disconnected", device);
     monitorUnregisterDevice(device, this.usbConnectRetryTime);
   }
@@ -399,6 +412,24 @@ export class PhysicalConnector {
     this.disableAllClients();
     for (const manager of this.devicesManager) {
       this.closeDeviceManager(manager);
+    }
+    if (!this.pendingDeviceTasks.size) return;
+    // Leave time for the daemon to finish its own three-second shutdown.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.all(this.pendingDeviceTasks),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            defaultLogger.debug(
+              `Timed out waiting for ${this.pendingDeviceTasks.size} device tasks`,
+            );
+            resolve();
+          }, 2500);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
